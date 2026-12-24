@@ -63,9 +63,9 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(numafabric_warnings INTERFACE)
 if(MSVC)
-    target_compile_options(numafabric_warnings INTERFACE /W4 /WX /permissive- /Zc:externC)
+    target_compile_options(numafabric_warnings INTERFACE /W4 $<$<BOOL:${NUMAFABRIC_WARNINGS_AS_ERRORS}>:/WX> /permissive- /Zc:externC)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(numafabric_warnings INTERFACE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(numafabric_warnings INTERFACE -Wall -Wextra -Wpedantic $<$<BOOL:${NUMAFABRIC_WARNINGS_AS_ERRORS}>:-Werror>)
 endif()
 
 # ---------------------------------------------------------------------------

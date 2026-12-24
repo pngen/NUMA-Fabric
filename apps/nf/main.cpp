@@ -34,6 +34,7 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    try {
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--backend" && i + 1 < args.size()) backend = args[++i];
         else if (args[i] == "--nodes" && i + 1 < args.size()) nodes = std::stoul(args[++i]);
@@ -42,6 +43,8 @@ int main(int argc, char** argv) {
         else if (command.empty()) command = args[i];
         else if (path.empty()) path = args[i];
     }
+    } catch (const std::exception&) { std::printf("error: invalid number\n"); return 1; }
+    if (backend != "windows" && backend != "synthetic") { std::printf("error: unknown backend %s\n", backend.c_str()); return 1; }
     if (command.empty()) command = "summary";
 
     std::unique_ptr<Runtime> rt;
@@ -66,7 +69,7 @@ int main(int argc, char** argv) {
         if (command == "discover" || command == "summary" || command == "snapshot") {
             if (json) { std::printf("%s\n", rt->summary_json().c_str()); }
             else { std::printf("%s", rt->summary_text().c_str()); }
-            if (command == "snapshot") {
+            if (command == "snapshot" && !json) { // the JSON summary carries the digest
                 auto snap = rt->snapshot();
                 std::printf("snapshot digest: %s\n", snap.digest_hex().c_str());
             }
@@ -157,6 +160,7 @@ int main(int argc, char** argv) {
             std::printf("affinity set: %s (count=%zu)\n", s.to_string().c_str(), s.count());
         } else if (command == "cuda-proof") {
             std::printf("error: cuda-proof requires a CUDA-enabled build\n");
+            return 3;
         } else {
             usage();
             return 1;

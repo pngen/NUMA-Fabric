@@ -14,12 +14,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
 using namespace numafabric;
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string backend = "synthetic";
     std::uint32_t nodes = 2;
@@ -33,7 +34,11 @@ int main(int argc, char** argv) {
         if (std::strcmp(a, "--backend") == 0 && i + 1 < argc) backend = argv[++i];
         else if (std::strcmp(a, "--nodes") == 0 && i + 1 < argc) nodes = std::stoul(argv[++i]);
         else if (std::strcmp(a, "--procs") == 0 && i + 1 < argc) procs = std::stoul(argv[++i]);
-        else if (std::strcmp(a, "--port") == 0 && i + 1 < argc) requested_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
+        else if (std::strcmp(a, "--port") == 0 && i + 1 < argc) {
+            const auto value = std::stoul(argv[++i]);
+            if (value > 65535) throw std::invalid_argument("port out of range");
+            requested_port = static_cast<std::uint16_t>(value);
+        }
         else if (std::strcmp(a, "--recover") == 0 && i + 1 < argc) recover_path = argv[++i];
         else if (std::strcmp(a, "--port-file") == 0 && i + 1 < argc) port_file = argv[++i];
     }
@@ -45,8 +50,10 @@ int main(int argc, char** argv) {
         cfg.processors_per_node = procs;
         cfg.group_capacity = 64;
         bk = backend::make_synthetic_backend(cfg);
-    } else {
+    } else if (backend == "windows") {
         bk = backend::make_windows_backend();
+    } else {
+        throw std::invalid_argument("unknown backend " + backend);
     }
 
     coord::Coordinator coordinator(std::move(bk));
@@ -73,4 +80,13 @@ int main(int argc, char** argv) {
     coordinator.shutdown();
     std::printf("STOPPED\n");
     return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::printf("nf-coordinator: %s\n", e.what());
+        return 2;
+    }
 }

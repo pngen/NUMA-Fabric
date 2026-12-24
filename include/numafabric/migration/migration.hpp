@@ -16,6 +16,7 @@
 #include "numafabric/memory/memory_manager.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -81,7 +82,8 @@ public:
 
     // Execute the governed reallocate/copy/rebind. On commit the old placement is
     // fenced; on failure the original authority is retained untouched.
-    void execute(AttemptId attempt_id);
+    // `authorized` (optional) is asked again at the commit.
+    void execute(AttemptId attempt_id, const std::function<bool()>& authorized = {});
 
     // Cancel / rollback a pending migration, restoring the original authority.
     void rollback(AttemptId attempt_id);
@@ -125,7 +127,7 @@ inline AttemptId MigrationManager::begin(const MigrateRequest& req) {
     // Request the region enter MIGRATION_PENDING. This is guarded by the region
     // state machine; a disallowed transition throws and the attempt is rolled back.
     try {
-        mem_.transition(req.memory_region, LifecycleState::MigrationPending);
+        mem_.request_migration(req.memory_region, req.worker);
     } catch (...) {
         attempts_.erase(id);
         throw;
@@ -133,7 +135,7 @@ inline AttemptId MigrationManager::begin(const MigrateRequest& req) {
     return id;
 }
 
-inline void MigrationManager::execute(AttemptId attempt_id) {
+inline void MigrationManager::execute(AttemptId attempt_id, const std::function<bool()>& authorized) {
     Migration snapshot;
     {
         std::lock_guard<std::mutex> lk(mutex_);
@@ -146,7 +148,17 @@ inline void MigrationManager::execute(AttemptId attempt_id) {
         snapshot = m;
     }
     // Governed reallocate/copy/rebind (never claimed as physical page migration).
-    auto view = mem_.governed_reallocate(snapshot.memory_region, snapshot.target_node, snapshot.copy_data);
+    memory::MemoryManager::MigrationView view;
+    try {
+        view = mem_.governed_reallocate(snapshot.memory_region, snapshot.target_node, snapshot.copy_data, authorized);
+    } catch (...) {
+        // For example the region was released meanwhile: the attempt is over.
+        std::lock_guard<std::mutex> lk(mutex_);
+        auto& m = attempts_[attempt_id];
+        m.lifecycle = LifecycleState::Failed;
+        m.active = false;
+        throw;
+    }
     {
         std::lock_guard<std::mutex> lk(mutex_);
         auto it = attempts_.find(attempt_id);

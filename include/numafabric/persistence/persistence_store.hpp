@@ -31,7 +31,8 @@ private:
 };
 
 inline constexpr std::uint8_t kContainerMagic[12] = {'N','U','M','A','F','A','B','R','I','C','P','1'};
-inline constexpr std::uint32_t kContainerVersion = 1;
+// Version 2 appends reservation owners and the reservation watermarks; version 1 is still read.
+inline constexpr std::uint32_t kContainerVersion = 2;
 inline constexpr std::uint64_t kMaxPersistedRecords = 1u << 20;
 
 struct PersistedWorker {
@@ -55,6 +56,8 @@ struct PersistedReservation {
     bool accelerator_capacity = false;
     ReservationGeneration generation = ReservationGeneration::initial();
     bool active = false;
+    WorkerId worker = WorkerId::invalid();
+    ProcessId owner = ProcessId::invalid();
 };
 
 struct PersistedPlacement {
@@ -86,6 +89,9 @@ struct PersistedState {
     std::vector<PersistedReservation> reservations;
     std::vector<PersistedPlacement> placements;
     std::vector<PersistedObservation> observations;
+    // Highest reservation id and generation issued so far (released ones included).
+    std::uint64_t last_reservation_id = 0;
+    ReservationGeneration reservation_generation = ReservationGeneration::initial();
 };
 
 // Deterministic binary serialization of a PersistedState.

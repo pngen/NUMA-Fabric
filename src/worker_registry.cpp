@@ -13,7 +13,17 @@ Worker WorkerRegistry::register_worker(WorkerId id, ProcessId pid, CoordinatorEp
     if (!id.is_valid()) throw WorkerError("register_worker requires a valid worker id");
     std::lock_guard<std::mutex> lk(mutex_);
     if (workers_.count(id)) throw WorkerError("worker already registered: " + id.to_string());
+    return register_locked(id, pid, epoch);
+}
 
+Worker WorkerRegistry::admit(WorkerId id, ProcessId pid, CoordinatorEpoch epoch) {
+    if (!id.is_valid()) throw WorkerError("admit requires a valid worker id");
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = workers_.find(id);
+    return it == workers_.end() ? register_locked(id, pid, epoch) : restart_locked(it->second, pid, epoch);
+}
+
+Worker WorkerRegistry::register_locked(WorkerId id, ProcessId pid, CoordinatorEpoch epoch) {
     Worker w;
     w.id = id;
     w.boot_id = WorkerBootId::from(next_boot_++);
@@ -36,11 +46,13 @@ Worker WorkerRegistry::restart_worker(WorkerId id, ProcessId pid, CoordinatorEpo
     auto it = workers_.find(id);
     if (it == workers_.end())
         throw WorkerError("cannot restart unknown worker " + id.to_string());
+    return restart_locked(it->second, pid, epoch);
+}
 
+Worker WorkerRegistry::restart_locked(Worker& w, ProcessId pid, CoordinatorEpoch epoch) {
     // A restarted worker is a NEW incarnation: fresh boot id, and worker-specific
     // generation gates reset for the new incarnation. The old incarnation's higher
     // generations must NOT fence the fresh incarnation.
-    Worker& w = it->second;
     w.boot_id = WorkerBootId::from(next_boot_++);
     ++w.incarnation;
     w.process_id = pid;
@@ -70,6 +82,11 @@ bool WorkerRegistry::restore(const Worker& w) {
     return true;
 }
 
+void WorkerRegistry::raise_boot_floor(std::uint64_t floor) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (next_boot_ < floor) next_boot_ = floor;
+}
+
 void WorkerRegistry::mark_dead(WorkerId id, WorkerBootId boot) {
     std::lock_guard<std::mutex> lk(mutex_);
     auto it = workers_.find(id);
@@ -97,7 +114,7 @@ std::optional<Worker> WorkerRegistry::snapshot(WorkerId id) const {
 }
 
 bool WorkerRegistry::commit_binding(WorkerId id, WorkerBootId boot, BindingId binding, NumaNodeId node,
-                                    const AffinitySet& set, BindingGeneration& generation) {
+                                    const AffinitySet& set, BindingGeneration& generation, bool applied) {
     std::lock_guard<std::mutex> lk(mutex_);
     auto it = workers_.find(id);
     if (it == workers_.end() || !it->second.alive || it->second.boot_id != boot) return false;
@@ -108,7 +125,15 @@ bool WorkerRegistry::commit_binding(WorkerId id, WorkerBootId boot, BindingId bi
     w.node = node;
     w.bound = true;
     w.requested_affinity = set;
-    w.current_affinity = set;
+    w.current_affinity = applied ? set : AffinitySet{};
+    return true;
+}
+
+bool WorkerRegistry::record_observation(WorkerId id, WorkerBootId boot, ObservationGeneration generation) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = workers_.find(id);
+    if (it == workers_.end() || !it->second.alive || it->second.boot_id != boot) return false;
+    if (it->second.last_observation_generation < generation) it->second.last_observation_generation = generation;
     return true;
 }
 

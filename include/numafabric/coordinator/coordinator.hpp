@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace numafabric {
@@ -61,14 +62,16 @@ public:
 
 private:
     struct ConnState {
-        WorkerId worker_id = WorkerId::invalid();
-        WorkerBootId boot = WorkerBootId::invalid();
-        bool is_worker = false;
+        std::vector<std::pair<WorkerId, WorkerBootId>> workers; // every incarnation registered on it
+    };
+    struct ConnThread {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> finished;
     };
 
     Runtime runtime_;
     std::thread accept_thread_;
-    std::vector<std::thread> conn_threads_;
+    std::vector<ConnThread> conn_threads_;
     std::atomic<bool> running_{false};
     std::atomic<bool> bound_{false};   // a listener is bound and not yet shut down
     std::atomic<std::uint64_t> next_conn_{1};
@@ -79,6 +82,7 @@ private:
     std::map<std::uint64_t, ConnState> conns_;
     std::map<std::uint64_t, std::uintptr_t> sockets_;   // open client sockets (conn_mutex_)
 
+    void serve_connection(std::uint64_t conn_id, std::uintptr_t socket);
     bool validate_authority(WorkerId id, WorkerBootId boot, AuthorityVerification& out) const;
     std::vector<std::uint8_t> reply(std::uint16_t type, protocol::WireWriter& payload) const;
 };

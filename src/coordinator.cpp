@@ -7,6 +7,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -35,14 +36,18 @@ Coordinator::Coordinator(std::unique_ptr<backend::Backend> backend)
 Coordinator::~Coordinator() { shutdown(); }
 
 std::uint16_t Coordinator::bind(std::uint16_t requested_port) {
+    if (bound_.load()) throw RuntimeError("coordinator is already bound");
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) throw RuntimeError("WSAStartup failed");
 
     SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listen_sock == INVALID_SOCKET) { WSACleanup(); throw RuntimeError("socket() failed"); }
 
-    BOOL reuse = TRUE;
-    setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    // On Windows SO_REUSEADDR would let a second coordinator share the port.
+    BOOL exclusive = TRUE;
+    if (setsockopt(listen_sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) == SOCKET_ERROR) {
+        closesocket(listen_sock); WSACleanup(); throw RuntimeError("setsockopt() failed");
+    }
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -62,54 +67,68 @@ std::uint16_t Coordinator::bind(std::uint16_t requested_port) {
     running_.store(true);
     bound_.store(true);
 
-    accept_thread_ = std::thread([this] {
+    accept_thread_ = std::thread([this, listen_sock] {
         while (running_.load()) {
-            SOCKET cl = ::accept(static_cast<SOCKET>(listen_socket_), nullptr, nullptr);
-            if (cl == INVALID_SOCKET) { if (!running_.load()) break; continue; }
+            SOCKET cl = ::accept(listen_sock, nullptr, nullptr);
+            if (cl == INVALID_SOCKET) {
+                if (!running_.load()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            // Threads of ended connections are joined here, not only at shutdown.
+            for (auto it = conn_threads_.begin(); it != conn_threads_.end();) {
+                if (it->finished->load()) { it->thread.join(); it = conn_threads_.erase(it); }
+                else ++it;
+            }
             const auto conn_id = next_conn_.fetch_add(1) + 1;
-            { std::lock_guard<std::mutex> lk(conn_mutex_); conns_[conn_id] = ConnState{}; sockets_[conn_id] = static_cast<std::uintptr_t>(cl); }
-            conn_threads_.emplace_back([this, cl, conn_id] {
-                FrameStreamDecoder decoder;
-                bool lost = false;
-                {
-                    std::vector<std::uint8_t> buf(16 * 1024);
-                    while (true) {
-                        const int n = ::recv(cl, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-                        if (n == 0) { lost = true; break; }
-                        if (n == SOCKET_ERROR) {
-                            const int err = WSAGetLastError();
-                            if (err == WSAECONNRESET || err == WSAECONNABORTED) { lost = true; break; }
-                            if (err == WSAEWOULDBLOCK) { continue; }
-                            lost = true; break;
-                        }
-                        // push() may already decode a complete frame; process it.
-                        if (auto fr = decoder.push(buf.data(), static_cast<std::size_t>(n))) {
-                            auto reply = handle_frame(conn_id, *fr);
-                            if (!reply.empty() && !send_all(cl, reply)) { lost = true; break; }
-                        }
-                        // Drain any further complete frames buffered.
-                        while (!lost) {
-                            auto more = decoder.push(nullptr, 0);
-                            if (!more) break;
-                            auto reply = handle_frame(conn_id, *more);
-                            if (!reply.empty() && !send_all(cl, reply)) { lost = true; }
-                        }
-                        if (lost) break;
-                    }
-                }
-                { std::lock_guard<std::mutex> lk(conn_mutex_); sockets_.erase(conn_id); }
+            try {
+                { std::lock_guard<std::mutex> lk(conn_mutex_); conns_[conn_id] = ConnState{}; sockets_[conn_id] = static_cast<std::uintptr_t>(cl); }
+                conn_threads_.reserve(conn_threads_.size() + 1);
+                auto finished = std::make_shared<std::atomic<bool>>(false);
+                std::thread thread([this, cl, conn_id, finished] {
+                    serve_connection(conn_id, static_cast<std::uintptr_t>(cl));
+                    finished->store(true);
+                });
+                conn_threads_.push_back(ConnThread{std::move(thread), std::move(finished)});
+            } catch (const std::exception&) {
+                // No thread for this connection: it is closed, the coordinator keeps serving.
+                { std::lock_guard<std::mutex> lk(conn_mutex_); conns_.erase(conn_id); sockets_.erase(conn_id); }
                 ::closesocket(cl);
-                if (lost) {
-                    ConnState st;
-                    { std::lock_guard<std::mutex> lk(conn_mutex_); auto it = conns_.find(conn_id); if (it != conns_.end()) st = it->second; }
-                    if (st.is_worker && st.worker_id.is_valid())
-                        runtime_.mark_worker_dead(st.worker_id, st.boot);
-                }
-                { std::lock_guard<std::mutex> lk(conn_mutex_); conns_.erase(conn_id); }
-            });
+            }
         }
     });
     return port_;
+}
+
+void Coordinator::serve_connection(std::uint64_t conn_id, std::uintptr_t socket) {
+    const auto cl = static_cast<SOCKET>(socket);
+    try {
+        FrameStreamDecoder decoder;
+        std::vector<std::uint8_t> buf(16 * 1024);
+        bool open = true;
+        while (open) {
+            const int n = ::recv(cl, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+            if (n <= 0) break;
+            // Handle every complete frame that is buffered now.
+            auto frame = decoder.push(buf.data(), static_cast<std::size_t>(n));
+            while (open && frame) {
+                const auto answer = handle_frame(conn_id, *frame);
+                open = answer.empty() || send_all(cl, answer);
+                if (open) frame = decoder.push(nullptr, 0);
+            }
+        }
+    } catch (const std::exception&) {
+        // A malformed frame ends this connection, never the process.
+    }
+    ConnState st;
+    {
+        std::lock_guard<std::mutex> lk(conn_mutex_);
+        sockets_.erase(conn_id);
+        const auto it = conns_.find(conn_id);
+        if (it != conns_.end()) { st = std::move(it->second); conns_.erase(it); }
+    }
+    ::closesocket(cl);
+    for (const auto& [worker, boot] : st.workers) runtime_.mark_worker_dead(worker, boot);
 }
 
 void Coordinator::shutdown() {
@@ -133,7 +152,7 @@ void Coordinator::shutdown() {
             ::CancelIoEx(reinterpret_cast<HANDLE>(sock), nullptr);
         }
     }
-    for (auto& t : conn_threads_) { if (t.joinable()) t.join(); }
+    for (auto& t : conn_threads_) { if (t.thread.joinable()) t.thread.join(); }
     conn_threads_.clear();
     WSACleanup();
 }
@@ -164,15 +183,15 @@ std::vector<std::uint8_t> Coordinator::reply(std::uint16_t type, protocol::WireW
 }
 
 std::uint64_t Coordinator::worker_incarnation(WorkerId id) const {
-    const auto* w = runtime_.worker(id);
+    const auto w = runtime_.worker_snapshot(id);
     return w ? w->incarnation : 0;
 }
 std::optional<WorkerBootId> Coordinator::worker_boot(WorkerId id) const {
-    const auto* w = runtime_.worker(id);
+    const auto w = runtime_.worker_snapshot(id);
     return w ? std::optional<WorkerBootId>(w->boot_id) : std::nullopt;
 }
 bool Coordinator::worker_alive(WorkerId id) const {
-    const auto* w = runtime_.worker(id);
+    const auto w = runtime_.worker_snapshot(id);
     return w && w->alive;
 }
 
@@ -187,24 +206,34 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
         return reply(static_cast<std::uint16_t>(MsgType::Error), w);
     };
 
+    // Bytes after the last field mean that the sender built another message than was read.
+    const auto require_end = [](const WireReader& r) {
+        if (!r.at_end()) throw WireError("trailing bytes in the payload");
+    };
+
     try {
         switch (type) {
             case MsgType::Register: {
                 WireReader r(frame.payload);
                 const auto worker_id = WorkerId::from(r.u64());
                 const auto process_id = ProcessId::from(r.u64());
+                require_end(r);
                 if (!worker_id.is_valid()) return error_reply("invalid worker id", AuthorityVerification::RejectedUnknown);
-                affinity::Worker w;
-                if (runtime_.worker(worker_id) == nullptr) w = runtime_.register_worker(worker_id, process_id);
-                else w = runtime_.restart_worker(worker_id, process_id); // new incarnation -> fresh boot
-                { std::lock_guard<std::mutex> lk(conn_mutex_); conns_[conn_id] = ConnState{worker_id, w.boot_id, true}; }
+                const auto w = runtime_.admit_worker(worker_id, process_id); // fresh boot
+                {
+                    std::lock_guard<std::mutex> lk(conn_mutex_);
+                    auto& mine = conns_[conn_id].workers;
+                    std::erase_if(mine, [&](const auto& x) { return x.first == worker_id; });
+                    mine.emplace_back(worker_id, w.boot_id);
+                }
+                const auto topo = runtime_.topology_copy();
                 WireWriter out;
                 out.u64(w.boot_id.value());
-                out.u64(runtime_.epoch().value());
+                out.u64(w.registered_epoch.value()); // the epoch its authority is bound to
                 out.u64(runtime_.policy_generation());
-                out.u64(runtime_.topology().generation.value());
-                out.u32(static_cast<std::uint32_t>(runtime_.topology().numa_node_count()));
-                out.u64(runtime_.topology().semantic_digest().value());
+                out.u64(topo.generation.value());
+                out.u32(static_cast<std::uint32_t>(topo.numa_node_count()));
+                out.u64(topo.semantic_digest().value());
                 return reply(static_cast<std::uint16_t>(MsgType::RegisterAck), out);
             }
             case MsgType::PlacementRequest: {
@@ -221,6 +250,7 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 const auto cpu = r.u32();
                 const auto allow_fallback = r.u8() != 0;
                 const auto revalidation = r.u8() != 0;
+                require_end(r);
                 // Deterministic authority order: epoch, then boot.
                 if (epoch != runtime_.epoch().value())
                     return error_reply("stale coordinator epoch", AuthorityVerification::StaleEpoch);
@@ -237,7 +267,6 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 req.preferred_accelerator = accel;
                 req.required_cpu_count = cpu;
                 req.allow_fallback = allow_fallback;
-                req.policy_generation = PolicyGeneration::from(runtime_.policy_generation() + 1);
                 req.revalidation_pending = revalidation != 0;
                 auto decision = runtime_.plan(req);
                 WireWriter out;
@@ -265,6 +294,7 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 const auto cpu = r.u32();
                 const auto accel = AcceleratorId::from(r.u64());
                 const auto accel_cap = r.u8() != 0;
+                require_end(r);
                 AuthorityVerification av;
                 if (!validate_authority(worker_id, boot, av)) return error_reply("stale reserve authority", av);
                 reservation::ReserveRequest rr;
@@ -280,11 +310,12 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 const auto worker_id = WorkerId::from(r.u64());
                 const auto boot = WorkerBootId::from(r.u64());
                 const auto res_id = ReservationId::from(r.u64());
+                require_end(r);
                 AuthorityVerification av;
                 if (!validate_authority(worker_id, boot, av)) return error_reply("stale release authority", av);
                 // Only the reserving worker releases a reservation (recovered reservations carry
                 // no owner and remain releasable).
-                const auto* held = runtime_.reservations().get(res_id);
+                const auto held = runtime_.reservations().snapshot(res_id);
                 if (held && held->worker.is_valid() && held->worker != worker_id)
                     return error_reply("reservation held by another worker", AuthorityVerification::StaleReservation);
                 runtime_.release_reservation(res_id);
@@ -296,10 +327,12 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 const auto worker_id = WorkerId::from(r.u64());
                 const auto boot = WorkerBootId::from(r.u64());
                 const auto node = NumaNodeId::from(r.u64());
-                const auto apply = r.u8() != 0;
+                (void)r.u8(); // the worker asks for its own thread; it applies the affinity itself
+                require_end(r);
                 AuthorityVerification av;
                 if (!validate_authority(worker_id, boot, av)) return error_reply("stale bind authority", av);
-                auto bind = runtime_.bind_worker(worker_id, boot, node, apply);
+                // Applying here would bind this connection's thread instead of the worker's.
+                auto bind = runtime_.bind_worker(worker_id, boot, node, false);
                 WireWriter out;
                 out.u64(bind.binding_id.value());
                 out.u64(bind.generation.value());
@@ -313,9 +346,11 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 const auto region = MemoryRegionId::from(r.u64());
                 const auto target = NumaNodeId::from(r.u64());
                 const auto reason = r.str();
+                require_end(r);
                 AuthorityVerification av;
                 if (!validate_authority(worker_id, boot, av)) return error_reply("stale migrate authority", av);
-                Runtime::Auth auth{runtime_.epoch(), boot};
+                const auto w = runtime_.worker_snapshot(worker_id);
+                Runtime::Auth auth{w->registered_epoch, boot};
                 auto committed = runtime_.migrate(region, target, worker_id, auth, reason);
                 WireWriter out; out.u8(committed ? 1 : 0);
                 return reply(static_cast<std::uint16_t>(MsgType::MigrateReply), out);
@@ -327,6 +362,7 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 const auto node = NumaNodeId::from(r.u64());
                 const auto src = static_cast<ProvenanceSource>(r.u8());
                 const auto stale = r.u8() != 0;
+                require_end(r);
                 AuthorityVerification av;
                 if (!validate_authority(worker_id, boot, av)) return error_reply("stale observe authority", av);
                 runtime_.observe(worker_id, boot, node, src, stale);
@@ -340,7 +376,7 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 return reply(static_cast<std::uint16_t>(MsgType::Shutdown), out);
             }
             case MsgType::DiscoverRequest: {
-                const auto& t = runtime_.topology();
+                const auto t = runtime_.topology_copy();
                 WireWriter out;
                 out.u32(static_cast<std::uint32_t>(t.numa_node_count()));
                 out.u32(static_cast<std::uint32_t>(t.groups.size()));
@@ -353,8 +389,10 @@ std::vector<std::uint8_t> Coordinator::handle_frame(std::uint64_t conn_id, const
                 WireReader r(frame.payload);
                 const auto worker_id = WorkerId::from(r.u64());
                 const auto boot = WorkerBootId::from(r.u64());
+                require_end(r);
                 AuthorityVerification av;
                 if (!validate_authority(worker_id, boot, av)) return error_reply("stale revalidate authority", av);
+                runtime_.discover(); // physical evidence, not a mere acknowledgement
                 WireWriter out; out.u8(1);
                 return reply(static_cast<std::uint16_t>(MsgType::RevalidateReply), out);
             }

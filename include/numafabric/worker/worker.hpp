@@ -61,8 +61,10 @@ public:
     bool send_migrate(WorkerId id, WorkerBootId boot, std::uint64_t region, std::uint64_t target, std::string reason);
     bool send_observe(WorkerId id, WorkerBootId boot, std::uint64_t node, std::uint8_t source, bool stale);
     bool send_ping();
+    // Has the coordinator revalidate its physical topology evidence (needed after recovery).
+    bool send_revalidate(WorkerId id, WorkerBootId boot);
 
-    // Returns the last authority-rejection reason if an Error frame was received.
+    // Whether the latest request was answered with an Error frame, and its reason.
     bool last_was_error() const { return last_error_; }
     std::string last_error_message() const { return last_error_message_; }
     std::uint8_t last_error_code() const { return last_error_code_; }
@@ -76,6 +78,10 @@ private:
     std::string last_error_message_;
     std::uint8_t last_error_code_ = 0;
 
+    // Sends one request and returns its reply; nullopt when the connection ended, the reply is an
+    // Error frame, or it is not of the expected type.
+    std::optional<protocol::Frame> request(protocol::MsgType type, const protocol::WireWriter& payload,
+                                           protocol::MsgType expected);
     bool send_frame(const std::vector<std::uint8_t>& frame);
     std::optional<protocol::Frame> recv_frame();
     void record_error(const protocol::Frame& f);

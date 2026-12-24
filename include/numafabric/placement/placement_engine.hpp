@@ -77,6 +77,8 @@ struct PlacementModel {
     std::map<std::string, double> policy_weight;
     // node set that holds a reservation (headroom already reserved)
     std::map<NumaNodeId, Bytes> reserved_capacity;
+    // governed memory already allocated per node (it may lie within a reservation)
+    std::map<NumaNodeId, Bytes> allocated_capacity;
 };
 
 // ---------------------------------------------------------------------------
@@ -92,6 +94,7 @@ struct PlacementDecision {
     LocalityClass expected_locality_class = LocalityClass::Unknown;
     Provenance provenance = Provenance::unknown();
     PolicyGeneration policy_generation = PolicyGeneration::invalid();
+    HostGeneration host_generation = HostGeneration::invalid(); // topology the decision was made on
     PlacementId placement_id = PlacementId::invalid();
     PlacementGeneration placement_generation = PlacementGeneration::invalid();
     std::vector<CandidateCost> ranked_candidates;

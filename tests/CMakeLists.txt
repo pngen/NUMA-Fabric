@@ -16,6 +16,7 @@ nf_add_test(property      test_property.cpp)
 nf_add_test(concurrency   test_concurrency.cpp)
 nf_add_test(regression    test_regression.cpp)
 nf_add_test(shutdown      test_shutdown.cpp)
+nf_add_test(contract      test_contract.cpp)
 
 if(NUMAFABRIC_ENABLE_CUDA)
     add_executable(test_cuda test_cuda.cpp)

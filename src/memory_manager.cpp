@@ -31,6 +31,18 @@ NumaNodeId MemoryManager::choose_observed_node(const MemoryRegion& r) const {
     return r.intended_node;
 }
 
+void MemoryManager::add_region_usage(const MemoryRegion& r) {
+    const auto& shares = r.backend_result.node_shares;
+    if (shares.empty()) add_node_usage(choose_observed_node(r), r.granted_bytes.value());
+    for (const auto& [node, bytes] : shares) add_node_usage(node, bytes.value());
+}
+
+void MemoryManager::sub_region_usage(const MemoryRegion& r) {
+    const auto& shares = r.backend_result.node_shares;
+    if (shares.empty()) sub_node_usage(choose_observed_node(r), r.granted_bytes.value(), false);
+    for (const auto& [node, bytes] : shares) sub_node_usage(node, bytes.value(), false);
+}
+
 MemoryRegion MemoryManager::allocate(const AllocateRequest& req) {
     if (req.bytes.is_zero()) {
         throw InvalidTransitionError("cannot allocate zero bytes");
@@ -80,10 +92,15 @@ MemoryRegion MemoryManager::allocate(const AllocateRequest& req) {
     r.workload_id = req.workload_id;
     r.tag = req.tag;
     r.provenance = req.provenance;
+    if (r.provenance.source == ProvenanceSource::Unknown) {
+        r.provenance = backend_.kind() == backend::BackendKind::Synthetic
+                           ? Provenance::synthetic("synthetic backend")
+                           : Provenance::derived("requested node; page placement is not measured");
+    }
     r.created_ms = Clock::now_ns();
     r.updated_ms = r.created_ms;
 
-    if (backend_failed) {
+    if (backend_failed || !result.ok()) {
         r.state = LifecycleState::Failed;
         r.locality_current = false;
         regions_[id] = r;
@@ -100,9 +117,7 @@ MemoryRegion MemoryManager::allocate(const AllocateRequest& req) {
     r.backend_result = result;
     r.state = req.touch ? LifecycleState::Active : LifecycleState::Allocated;
 
-    const auto node = choose_observed_node(r);
-    if (node.is_valid()) add_node_usage(node, r.granted_bytes.value());
-    else if (req.intended_node.is_valid()) add_node_usage(req.intended_node, r.granted_bytes.value());
+    add_region_usage(r);
 
     regions_[id] = r;
     (void)backend_error;
@@ -134,8 +149,7 @@ void MemoryManager::release(MemoryRegionId id, std::optional<MemoryGeneration> e
             throw InvalidTransitionError("release not permitted from state " +
                                           std::string(lifecycle_name(r.state)));
         }
-        const auto node = choose_observed_node(r);
-        if (node.is_valid()) sub_node_usage(node, r.granted_bytes.value(), false);
+        sub_region_usage(r);
         r.state = LifecycleState::Released;
         r.updated_ms = Clock::now_ns();
         r.locality_current = false;
@@ -159,6 +173,19 @@ void MemoryManager::transition(MemoryRegionId id, LifecycleState to) {
                                      " to " + std::string(lifecycle_name(to)) + " is not guarded");
     }
     r.state = to;
+    r.updated_ms = Clock::now_ns();
+}
+
+void MemoryManager::request_migration(MemoryRegionId id, WorkerId worker) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = regions_.find(id);
+    if (it == regions_.end()) throw InvalidTransitionError("migration of unknown region " + id.to_string());
+    auto& r = it->second;
+    if (r.associated_worker.is_valid() && r.associated_worker != worker)
+        throw InvalidTransitionError("region " + id.to_string() + " belongs to another worker");
+    if (r.state != LifecycleState::Rebound && !can_transition(r.state, LifecycleState::MigrationPending))
+        throw InvalidTransitionError("migration not permitted from " + std::string(lifecycle_name(r.state)));
+    r.state = LifecycleState::MigrationPending;
     r.updated_ms = Clock::now_ns();
 }
 
@@ -206,7 +233,8 @@ bool MemoryManager::accounting_clean() const {
     return node_usage_.empty();
 }
 
-MemoryManager::MigrationView MemoryManager::governed_reallocate(MemoryRegionId id, NumaNodeId target, bool copy_data) {
+MemoryManager::MigrationView MemoryManager::governed_reallocate(MemoryRegionId id, NumaNodeId target, bool copy_data,
+                                                                const std::function<bool()>& authorized) {
     MigrationView out;
 
     // Allocate the new homed buffer at the target node (a strict placement).
@@ -233,6 +261,7 @@ MemoryManager::MigrationView MemoryManager::governed_reallocate(MemoryRegionId i
         snapshot = r;
     }
     spec.bytes = snapshot.granted_bytes;
+    spec.alignment = snapshot.alignment;
 
     backend::AllocationResult new_res;
     bool new_ok = true;
@@ -240,7 +269,7 @@ MemoryManager::MigrationView MemoryManager::governed_reallocate(MemoryRegionId i
         std::lock_guard<std::mutex> bk(backend_call_mutex_);
         try {
             new_res = backend_.allocate(spec);
-        } catch (const backend::BackendError&) {
+        } catch (const std::exception&) {
             new_ok = false;
         }
     }
@@ -285,11 +314,13 @@ MemoryManager::MigrationView MemoryManager::governed_reallocate(MemoryRegionId i
     {
         std::lock_guard<std::mutex> lk(mutex_);
         auto it = regions_.find(id);
-        if (it != regions_.end() && it->second.state == LifecycleState::Migrating) {
+        const bool migrating = it != regions_.end() && it->second.state == LifecycleState::Migrating;
+        if (migrating && authorized && !authorized()) {
+            it->second.state = LifecycleState::Active;
+        } else if (migrating) {
             auto& r = it->second;
             // move accounting from old node to new node
-            const auto old_node = choose_observed_node(snapshot);
-            if (old_node.is_valid()) sub_node_usage(old_node, r.granted_bytes.value(), false);
+            sub_region_usage(r);
             r.backend_result = new_res;
             r.actual_node = new_res.observed_node;
             r.intended_node = target;
@@ -299,8 +330,7 @@ MemoryManager::MigrationView MemoryManager::governed_reallocate(MemoryRegionId i
             r.generation = r.generation.next();
             r.state = LifecycleState::Rebound;
             r.updated_ms = Clock::now_ns();
-            const auto new_node = choose_observed_node(r);
-            if (new_node.is_valid()) add_node_usage(new_node, r.granted_bytes.value());
+            add_region_usage(r);
             out.committed = true;
             out.copy_succeeded = true;
             out.new_node = new_res.observed_node.is_valid() ? new_res.observed_node : target;

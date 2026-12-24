@@ -52,6 +52,7 @@ int main(int argc, char** argv) {
     bool hold = false;
     bool release_at_end = true;
 
+    try {
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
         if (std::strcmp(a, "--id") == 0 && i + 1 < argc) id = std::stoul(argv[++i]);
@@ -63,6 +64,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(a, "--no-release") == 0) release_at_end = false;
         else if (std::strcmp(a, "--marker") == 0 && i + 1 < argc) g_marker = argv[++i];
     }
+    } catch (const std::exception&) { std::printf("nf-worker: invalid number\n"); return 1; }
     if (port == 0) { std::printf("nf-worker: --port is required\n"); return 1; }
 
     try {
@@ -81,20 +83,32 @@ int main(int argc, char** argv) {
                " single=" + std::to_string(disc.single_node ? 1 : 0));
 
         for (int iter = 0; iter < iterations; ++iter) {
-            auto place = s.send_placement(WorkerId::from(id), reg.boot, reg.epoch, footprint, 0, 0, false, false, 0, 0, true, false);
+            const auto ask = [&] {
+                return s.send_placement(WorkerId::from(id), reg.boot, reg.epoch, footprint, 0, 0, false, false, 0, 0, true, false);
+            };
+            auto place = ask();
+            // A recovered coordinator answers only after its physical evidence was revalidated.
+            if (place.ok && place.decision == static_cast<std::uint8_t>(PlacementDecisionKind::RevalidationRequired)) {
+                if (!s.send_revalidate(WorkerId::from(id), reg.boot)) { marker("REVALIDATE=failed " + s.last_error_message()); return 8; }
+                marker("REVALIDATED=true");
+                place = ask();
+            }
             marker("PLACED=iter=" + std::to_string(iter) + " node=" + std::to_string(place.node) +
                    " kind=" + std::to_string(place.decision) + " penalty=" + std::to_string(place.penalty) +
                    " binding=" + place.binding_constraint);
-            if (!place.ok) { marker("PLACE=failed " + s.last_error_message()); return 4; }
+            const bool placed = place.ok && (place.decision == static_cast<std::uint8_t>(PlacementDecisionKind::Place) ||
+                                             place.decision == static_cast<std::uint8_t>(PlacementDecisionKind::PlaceWithPenalty));
+            if (!placed) { marker("PLACE=failed " + s.last_error_message() + place.reason); return 4; }
 
             auto rr = s.send_reserve(WorkerId::from(id), reg.boot, place.node, footprint, 2, 0, false);
+            if (rr.first == 0) { marker("RESERVE=failed " + s.last_error_message()); return 6; }
             marker("RESERVED=iter=" + std::to_string(iter) + " id=" + std::to_string(rr.first));
 
             auto sum = checksum_work(static_cast<std::size_t>(footprint));
             marker("WORK=iter=" + std::to_string(iter) + " checksum=" + std::to_string(sum));
 
             if (release_at_end) {
-                s.send_release(WorkerId::from(id), reg.boot, rr.first);
+                if (!s.send_release(WorkerId::from(id), reg.boot, rr.first)) { marker("RELEASE=failed " + s.last_error_message()); return 7; }
                 marker("RELEASED=iter=" + std::to_string(iter));
             }
         }

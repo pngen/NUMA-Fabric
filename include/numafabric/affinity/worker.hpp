@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace numafabric {
@@ -70,7 +71,13 @@ public:
     Worker restart_worker(WorkerId id, ProcessId pid,
                           CoordinatorEpoch epoch = CoordinatorEpoch::invalid());
 
+    // Register an unknown worker or restart a known one, decided under one lock.
+    Worker admit(WorkerId id, ProcessId pid, CoordinatorEpoch epoch);
+
     void mark_dead(WorkerId id, WorkerBootId boot);
+
+    // Boot ids issued from now on are at least `floor`.
+    void raise_boot_floor(std::uint64_t floor);
 
     // Recover a persisted worker preserving its exact boot id + incarnation.
     // Returns false if a live worker with the same id already exists.
@@ -83,8 +90,13 @@ public:
 
     // Record a binding for incarnation `boot`, checking under the same lock that it is still
     // the current live incarnation. Returns false (and changes nothing) when it is not.
+    // The current affinity is known only when the binding was applied to the thread.
     bool commit_binding(WorkerId id, WorkerBootId boot, BindingId binding, NumaNodeId node,
-                        const AffinitySet& set, BindingGeneration& generation);
+                        const AffinitySet& set, BindingGeneration& generation, bool applied = true);
+
+    // Record an observation for incarnation `boot`; false (and no change) when it is not the
+    // current live incarnation.
+    bool record_observation(WorkerId id, WorkerBootId boot, ObservationGeneration generation);
 
     // Validate that a mutable operation's claimed boot id is the current
     // incarnation; otherwise the authority is stale.
@@ -98,6 +110,9 @@ private:
     mutable std::mutex mutex_;
     std::map<WorkerId, Worker> workers_;
     std::uint64_t next_boot_ = 1;
+
+    Worker register_locked(WorkerId id, ProcessId pid, CoordinatorEpoch epoch);
+    Worker restart_locked(Worker& w, ProcessId pid, CoordinatorEpoch epoch);
 };
 
 // ---------------------------------------------------------------------------
@@ -113,8 +128,11 @@ public:
         }
     }
 
-    // Movable, non-copyable.
-    ScopedThreadBinding(ScopedThreadBinding&& other) noexcept = default;
+    // Movable, non-copyable. Only the object moved to restores the affinity.
+    ScopedThreadBinding(ScopedThreadBinding&& other) noexcept
+        : backend_(other.backend_), original_(std::move(other.original_)), active_(other.active_) {
+        other.active_ = false;
+    }
     ScopedThreadBinding& operator=(ScopedThreadBinding&& other) = delete;
     ScopedThreadBinding(const ScopedThreadBinding&) = delete;
     ScopedThreadBinding& operator=(const ScopedThreadBinding&) = delete;

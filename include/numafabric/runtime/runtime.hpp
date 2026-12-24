@@ -23,8 +23,10 @@
 #include "numafabric/reservation/reservation_store.hpp"
 #include "numafabric/topology/topology.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -76,10 +78,14 @@ public:
     Runtime& operator=(const Runtime&) = delete;
 
     // ---- discovery --------------------------------------------------------
+    // Discovers (or revalidates) the physical topology. A topology that differs from the
+    // previous one starts a new host generation and makes recorded locality stale.
     topo::HostTopology discover();
     topo::TopologySnapshot snapshot() const;
+    // The current topology; the reference is valid until the next discover().
     const topo::HostTopology& topology() const { return topo_; }
-    std::uint64_t host_generation() const { return topo_.generation.value(); }
+    topo::HostTopology topology_copy() const { std::lock_guard<std::mutex> lk(mutex_); return topo_; }
+    std::uint64_t host_generation() const { std::lock_guard<std::mutex> lk(mutex_); return topo_.generation.value(); }
 
     // ---- accelerators -----------------------------------------------------
     std::vector<accel::AcceleratorInfo> refresh_accelerators();
@@ -111,6 +117,8 @@ public:
     // ---- workers & binding -----------------------------------------------
     affinity::Worker register_worker(WorkerId id, ProcessId pid);
     affinity::Worker restart_worker(WorkerId id, ProcessId pid);
+    // Registers an unknown worker or restarts a known one (fresh boot either way).
+    affinity::Worker admit_worker(WorkerId id, ProcessId pid);
     void mark_worker_dead(WorkerId id, WorkerBootId boot);
     const affinity::Worker* worker(WorkerId id) const;
     // A consistent copy of a worker record (taken under the registry lock).
@@ -125,7 +133,16 @@ public:
     BindResult bind_worker(WorkerId id, WorkerBootId boot, NumaNodeId node, bool apply_affinity);
 
     // ---- observations -----------------------------------------------------
+    // Records the latest observation of a worker (persisted; stale after recovery).
     void observe(WorkerId id, WorkerBootId boot, NumaNodeId node, ProvenanceSource source, bool stale);
+    struct Observation {
+        ObservationGeneration generation = ObservationGeneration::initial();
+        WorkerBootId boot = WorkerBootId::invalid();
+        NumaNodeId node = NumaNodeId::invalid();
+        ProvenanceSource source = ProvenanceSource::Unknown;
+        bool stale = false;
+    };
+    std::optional<Observation> observation(WorkerId id) const;
 
     // ---- migration / rebinding -------------------------------------------
     // The actual reallocate+copy+rebind is performed by MemoryManager; the
@@ -138,7 +155,7 @@ public:
     // ---- authority --------------------------------------------------------
     void advance_epoch();
     CoordinatorEpoch epoch() const { std::lock_guard<std::mutex> lk(mutex_); return epoch_; }
-    std::uint64_t policy_generation() const { return policy_generation_; }
+    std::uint64_t policy_generation() const { std::lock_guard<std::mutex> lk(mutex_); return policy_generation_; }
     void advance_policy_generation();
 
     // ---- observability ----------------------------------------------------
@@ -148,6 +165,8 @@ public:
 
     // ---- persistence ------------------------------------------------------
     void persist(const std::string& path);
+    // Takes over a persisted state completely or not at all. It starts a new coordinator epoch,
+    // and placement answers REVALIDATION_REQUIRED until discover() has run again.
     void recover(const std::string& path);
 
     // ---- accounting -------------------------------------------------------
@@ -170,12 +189,17 @@ private:
     migration::MigrationManager migrator_;
     CoordinatorEpoch epoch_ = CoordinatorEpoch::from(1);
     std::uint64_t policy_generation_ = 1;
-    std::uint64_t next_placement_ = 1;
+    std::atomic<std::uint64_t> next_binding_{1};
     std::uint64_t next_observation_ = 1;
+    std::map<WorkerId, Observation> observations_;
+    HostGeneration host_generation_floor_ = HostGeneration::initial(); // set by recovery
+    bool evidence_stale_ = false; // recovered, physical topology not revalidated yet
+    // Guards the topology, accelerators, epoch, generations and observations. The managers call
+    // back into the runtime under their own locks, so none is called while this is held.
     mutable std::mutex mutex_;
 
     std::function<Capacity(NumaNodeId)> node_capacity_provider() const;
-    placement::PlacementModel build_placement_model() const;
+    placement::PlacementModel build_placement_model(const topo::HostTopology& topo) const;
 };
 
 } // namespace numafabric

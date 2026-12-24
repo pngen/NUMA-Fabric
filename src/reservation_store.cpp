@@ -9,6 +9,43 @@
 namespace numafabric {
 namespace reservation {
 
+namespace {
+// Never wraps around, whatever the operands.
+bool exceeds(std::uint64_t used, std::uint64_t want, std::uint64_t limit) {
+    return want > limit || used > limit - want;
+}
+template <typename Map>
+std::uint64_t used_in(const Map& m, const typename Map::key_type& key) {
+    // find(): operator[] would leave a zero entry behind when the request is refused.
+    const auto it = m.find(key);
+    return it == m.end() ? 0 : it->second;
+}
+constexpr std::uint64_t kAccelCeiling = 64ULL * 1024 * 1024 * 1024;
+} // namespace
+
+std::string ReservationStore::refusal(const Reservation& r) const {
+    std::uint64_t capacity = node_capacity_ ? node_capacity_(r.node).value() : 0;
+    if (capacity == 0) capacity = UINT64_MAX;
+    if (!r.bytes.is_zero() && exceeds(used_in(node_mem_, r.node), r.bytes.value(), capacity))
+        return "memory capacity oversubscription on node " + r.node.to_string();
+    const auto slots = node_limit_slots_ ? node_limit_slots_(r.node) : std::nullopt;
+    if (r.cpu_slots > 0 && exceeds(used_in(node_slots_, r.node), r.cpu_slots, slots.value_or(UINT32_MAX)))
+        return "execution slot oversubscription on node " + r.node.to_string();
+    if (r.accelerator_capacity) {
+        if (!r.accelerator.is_valid()) return "accelerator capacity requires an accelerator";
+        if (exceeds(used_in(accel_mem_, r.accelerator), r.bytes.value(), kAccelCeiling))
+            return "accelerator-local capacity ceiling exceeded";
+    }
+    return {};
+}
+
+void ReservationStore::claim(const Reservation& r) {
+    if (!r.bytes.is_zero()) node_mem_[r.node] += r.bytes.value();
+    if (r.cpu_slots > 0) node_slots_[r.node] += r.cpu_slots;
+    if (r.accelerator_capacity && !r.bytes.is_zero()) accel_mem_[r.accelerator] += r.bytes.value();
+    reservations_[r.id] = r;
+}
+
 Reservation ReservationStore::reserve(const ReserveRequest& req) {
     if (!req.node.is_valid()) throw ReservationError("reservation requires a node");
     if (req.bytes.is_zero() && req.cpu_slots == 0 && !req.accelerator_capacity)
@@ -18,26 +55,6 @@ Reservation ReservationStore::reserve(const ReserveRequest& req) {
     const auto id = ReservationId::from(next_id_++);
     const auto gen = watermark_.next();
     watermark_ = gen;
-
-    // Read with find(): operator[] would leave a zero entry behind when the request is refused.
-    if (!req.bytes.is_zero()) {
-        const auto mit = node_mem_.find(req.node);
-        const auto already = mit == node_mem_.end() ? 0 : mit->second;
-        const auto want = already + req.bytes.value();
-        if (node_capacity_) {
-            const auto cap = node_capacity_(req.node).value();
-            if (cap != 0 && want > cap) {
-                throw ReservationError("memory capacity oversubscription on node " + req.node.to_string());
-            }
-        }
-    }
-    if (req.accelerator_capacity && req.accelerator.is_valid()) {
-        const auto ait = accel_mem_.find(req.accelerator);
-        const auto already = ait == accel_mem_.end() ? 0 : ait->second;
-        constexpr std::uint64_t kAccelCeiling = 64ULL * 1024 * 1024 * 1024;
-        if (already + req.bytes.value() > kAccelCeiling)
-            throw ReservationError("accelerator-local capacity ceiling exceeded");
-    }
 
     Reservation r;
     r.id = id;
@@ -52,12 +69,8 @@ Reservation ReservationStore::reserve(const ReserveRequest& req) {
     r.active = true;
     r.created_ms = 0;
 
-    if (!req.bytes.is_zero()) node_mem_[req.node] += req.bytes.value();
-    if (req.cpu_slots > 0) node_slots_[req.node] += req.cpu_slots;
-    if (req.accelerator_capacity && req.accelerator.is_valid())
-        accel_mem_[req.accelerator] += req.bytes.value();
-
-    reservations_[id] = r;
+    if (const auto why = refusal(r); !why.empty()) throw ReservationError(why);
+    claim(r);
     return r;
 }
 
@@ -101,18 +114,57 @@ bool ReservationStore::restore(const Reservation& r) {
     // Ids issued after recovery must not collide with recovered ones.
     if (r.id.value() >= next_id_) next_id_ = r.id.value() + 1;
     if (!r.active) { reservations_[r.id] = r; return true; }
-    if (!r.bytes.is_zero() && node_capacity_) {
-        const auto cap = node_capacity_(r.node).value();
-        const auto mit = node_mem_.find(r.node);
-        const auto used = mit == node_mem_.end() ? 0 : mit->second;
-        if (cap != 0 && used + r.bytes.value() > cap) return false; // capacity gone
-    }
-    if (!r.bytes.is_zero()) node_mem_[r.node] += r.bytes.value();
-    if (r.cpu_slots > 0) node_slots_[r.node] += r.cpu_slots;
-    if (r.accelerator_capacity && r.accelerator.is_valid()) accel_mem_[r.accelerator] += r.bytes.value();
-    reservations_[r.id] = r;
+    if (!refusal(r).empty()) return false; // capacity gone
+    claim(r);
     if (r.generation.value() > watermark_.value()) watermark_ = r.generation;
     return true;
+}
+
+void ReservationStore::restore_all(const std::vector<Reservation>& records, std::uint64_t last_id,
+                                   ReservationGeneration generation) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const auto reservations = reservations_;
+    const auto node_mem = node_mem_;
+    const auto node_slots = node_slots_;
+    const auto accel_mem = accel_mem_;
+    std::string why;
+    for (const auto& r : records) {
+        if (!r.id.is_valid() || r.id.value() == UINT64_MAX) why = "invalid reservation id";
+        else if (reservations_.count(r.id)) why = "duplicate reservation id";
+        else why = refusal(r);
+        if (!why.empty()) {
+            why = "cannot restore reservation " + r.id.to_string() + ": " + why;
+            break;
+        }
+        claim(r);
+        last_id = std::max(last_id, r.id.value());
+        if (generation < r.generation) generation = r.generation;
+    }
+    if (!why.empty()) {
+        reservations_ = reservations;
+        node_mem_ = node_mem;
+        node_slots_ = node_slots;
+        accel_mem_ = accel_mem;
+        throw ReservationError(why);
+    }
+    if (last_id >= next_id_) next_id_ = last_id + 1;
+    if (watermark_ < generation) watermark_ = generation;
+}
+
+std::vector<Reservation> ReservationStore::active(std::uint64_t& last_id, ReservationGeneration& generation) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    std::vector<Reservation> out;
+    for (const auto& [id, r] : reservations_) { if (r.active) out.push_back(r); }
+    last_id = next_id_ - 1;
+    generation = watermark_;
+    return out;
+}
+
+std::optional<Reservation> ReservationStore::snapshot(ReservationId id) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = reservations_.find(id);
+    if (it == reservations_.end()) return std::nullopt;
+    return it->second;
 }
 
 const Reservation* ReservationStore::get(ReservationId id) const {
@@ -158,11 +210,9 @@ bool ReservationStore::has_capacity(NumaNodeId node, Bytes want) const {
     std::lock_guard<std::mutex> lk(mutex_);
     auto it = node_mem_.find(node);
     const auto used = it == node_mem_.end() ? 0 : it->second;
-    const auto want_b = want.value();
     std::uint64_t cap = 0;
     if (node_capacity_) cap = node_capacity_(node).value();
-    if (cap != 0 && used + want_b > cap) return false;
-    return true;
+    return !exceeds(used, want.value(), cap != 0 ? cap : UINT64_MAX);
 }
 
 } // namespace reservation

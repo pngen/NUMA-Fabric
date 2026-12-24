@@ -48,7 +48,8 @@ struct GroupBit { WORD group; WORD bit; };
 void gather_numa_nodes(std::vector<topo::NumaNode>& node_register,
                        std::vector<std::vector<GroupBit>>& node_processors) {
     ProcessorInfoBuffer buf;
-    if (!query_processor_info(RelationNumaNode, buf)) return;
+    // RelationNumaNode reports only the primary group of a node that spans several groups.
+    if (!query_processor_info(RelationNumaNodeEx, buf) && !query_processor_info(RelationNumaNode, buf)) return;
 
     const unsigned char* p = buf.data.data();
     const unsigned char* end = p + buf.data.size();
@@ -58,7 +59,9 @@ void gather_numa_nodes(std::vector<topo::NumaNode>& node_register,
             const auto& numa = info->NumaNode;
             const auto node = NumaNodeId::from(static_cast<std::uint64_t>(numa.NodeNumber) + 1);
             std::vector<GroupBit> bits;
-            for (WORD i = 0; i < numa.GroupCount; ++i) {
+            // Before Windows Server 2022 GroupCount is 0 and only the first mask is present.
+            const WORD masks = numa.GroupCount ? numa.GroupCount : static_cast<WORD>(1);
+            for (WORD i = 0; i < masks; ++i) {
                 const auto ga = numa.GroupMasks[i];
                 for (unsigned b = 0; b < 64; ++b) {
                     if ((ga.Mask >> b) & 1ULL) {
@@ -85,7 +88,8 @@ void gather_numa_nodes(std::vector<topo::NumaNode>& node_register,
 
 bool numa_available_memory(NumaNodeId node, std::uint64_t& out) {
     ULONGLONG avail = 0;
-    if (GetNumaAvailableMemoryNode(static_cast<UCHAR>(node.value()), &avail)) {
+    // Public node ids are 1-based, OS node numbers are 0-based.
+    if (GetNumaAvailableMemoryNodeEx(static_cast<USHORT>(node.value() - 1), &avail)) {
         out = static_cast<std::uint64_t>(avail);
         return true;
     }
@@ -201,10 +205,13 @@ public:
         if (spec.kind == AllocationKind::Pinned) {
             throw BackendError("pinned page-locked host allocation requires the CUDA backend on this platform");
         }
+        if (spec.mode == PlacementMode::Interleaved) {
+            throw BackendError("interleaved placement is not available from the Windows backend");
+        }
+        const std::uint64_t align = spec.alignment.value();
+        if ((align & (align - 1)) != 0 && align != 0) throw BackendError("alignment is not a power of two");
 
-        // VirtualAlloc rounds to system granularity; honor a requested alignment
-        // by overallocating if needed.
-        std::uint64_t raw = spec.bytes.value();
+        const std::uint64_t raw = spec.bytes.value();
 
         // Choose a preferred node. NUMA node ids are 1-based in the public model;
         // the OS API wants the 0-based node number.
@@ -223,15 +230,30 @@ public:
         const bool numa = (spec.mode == PlacementMode::PreferredNode ||
                            spec.mode == PlacementMode::RequiredNode ||
                            spec.mode == PlacementMode::Local);
-        void* p;
-        if (numa) {
-            p = VirtualAllocExNuma(GetCurrentProcess(), nullptr, raw,
-                                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, node);
+        const auto map = [&](void* at, std::uint64_t size, DWORD type) -> void* {
+            return numa ? VirtualAllocExNuma(GetCurrentProcess(), at, static_cast<SIZE_T>(size), type, PAGE_READWRITE, node)
+                        : VirtualAlloc(at, static_cast<SIZE_T>(size), type, PAGE_READWRITE);
+        };
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        void* p = nullptr;
+        if (align <= si.dwAllocationGranularity) {
+            p = map(nullptr, raw, MEM_RESERVE | MEM_COMMIT);
+            if (!p) throw BackendError("VirtualAlloc failed: " + last_error());
         } else {
-            p = VirtualAllocExNuma(GetCurrentProcess(), nullptr, raw,
-                                   MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, node);
+            // Reserve enough to contain an aligned range and commit only that range; free()
+            // releases the whole reservation.
+            if (raw > UINT64_MAX - align) throw BackendError("allocation size and alignment overflow");
+            void* base = map(nullptr, raw + align, MEM_RESERVE);
+            if (!base) throw BackendError("VirtualAlloc failed: " + last_error());
+            const auto aligned = (reinterpret_cast<std::uintptr_t>(base) + (align - 1)) & ~static_cast<std::uintptr_t>(align - 1);
+            p = map(reinterpret_cast<void*>(aligned), raw, MEM_COMMIT);
+            if (!p) {
+                const auto error = last_error();
+                VirtualFree(base, 0, MEM_RELEASE);
+                throw BackendError("VirtualAlloc failed: " + error);
+            }
         }
-        if (!p) throw BackendError("VirtualAllocExNuma failed: " + last_error());
 
         // Touch pages to force commit (increment local access count).
         if (spec.touch) {
@@ -252,7 +274,9 @@ public:
 
     void free(const AllocationResult& alloc) override {
         if (alloc.ptr && alloc.ptr_valid) {
-            VirtualFree(alloc.ptr, 0, MEM_RELEASE);
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(alloc.ptr, &info, sizeof(info)) != 0 && info.AllocationBase != nullptr)
+                VirtualFree(info.AllocationBase, 0, MEM_RELEASE);
         }
     }
 
@@ -309,21 +333,14 @@ private:
         return buf;
     }
 
-    // Node owning the current thread, using current group + the node's groups.
+    // Node of the processor the current thread runs on.
     ULONG node_of_current_thread() {
-        GROUP_AFFINITY ga{};
-        if (!GetThreadGroupAffinity(GetCurrentThread(), &ga)) return 0;
-        // find which active processor in the current group maps to a node
-        auto host = discover_host();
-        for (const auto& n : host.nodes) {
-            for (const auto& pid : n.processors) {
-                const auto* p = host.find_processor(pid);
-                if (p && p->group.value() == static_cast<std::uint64_t>(ga.Group) + 1) {
-                    return static_cast<ULONG>(n.id.value() - 1);
-                }
-            }
-        }
-        return 0;
+        PROCESSOR_NUMBER processor{};
+        GetCurrentProcessorNumberEx(&processor);
+        USHORT node = 0;
+        if (!GetNumaProcessorNodeEx(&processor, &node) || node == 0xFFFF)
+            throw BackendError("the node of the current thread is unknown");
+        return node;
     }
 };
 

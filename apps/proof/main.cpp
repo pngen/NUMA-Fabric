@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -35,9 +36,16 @@ std::string read_file(const std::string& path) {
     return ss.str();
 }
 
-void wait_marker(const std::string& path, const std::string& needle) {
+// Waits for a step of `process`. A process that ended without it can never report it.
+void wait_marker(HANDLE process, const std::string& path, const std::string& needle) {
     while (true) {
-        if (std::ifstream(path).good() && read_file(path).find(needle) != std::string::npos) return;
+        const bool ended = !process || WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        const auto text = read_file(path);
+        if (text.find(needle) != std::string::npos) return;
+        if (ended) {
+            std::printf("FAIL: process ended before %s\n%s\n", needle.c_str(), text.c_str());
+            std::exit(1);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
 }
@@ -50,6 +58,18 @@ std::string extract(const std::string& s, const std::string& key) {
     if (nl != std::string::npos) val = val.substr(0, nl);
     const auto ws = val.find_first_of(" \r");
     return (ws == std::string::npos) ? val : val.substr(0, ws);
+}
+
+// Child processes end with this one, whatever way it ends.
+HANDLE child_job() {
+    static const HANDLE job = [] {
+        const HANDLE j = CreateJobObjectA(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info, sizeof(info));
+        return j;
+    }();
+    return job;
 }
 
 HANDLE spawn_process(const std::string& cmdline) {
@@ -65,6 +85,7 @@ HANDLE spawn_process(const std::string& cmdline) {
     BOOL ok = CreateProcessA(nullptr, buf, nullptr, nullptr, FALSE, 0, nullptr, exe_dir.c_str(), &si, &pi);
     delete[] buf;
     if (!ok) { std::printf("spawn failed: %s\n", full.c_str()); return nullptr; }
+    AssignProcessToJobObject(child_job(), pi.hProcess);
     CloseHandle(pi.hThread);
     return pi.hProcess;
 }
@@ -114,17 +135,17 @@ int main(int argc, char** argv) {
     { std::ofstream(markerA, std::ios::trunc).close(); std::ofstream(markerB, std::ios::trunc).close(); }
 
     HANDLE hA = spawn_process(worker_cmd(10, port, markerA));
-    wait_marker(markerA, "BOOT=");
+    wait_marker(hA, markerA, "BOOT=");
     const auto aBootId = WorkerBootId::from(std::stoull(extract(read_file(markerA), "BOOT=")));
     std::printf("[worker A] boot=%llu\n", aBootId.value());
 
     HANDLE hB = spawn_process(worker_cmd(20, port, markerB));
-    wait_marker(markerB, "BOOT=");
+    wait_marker(hB, markerB, "BOOT=");
     const auto bBootId = WorkerBootId::from(std::stoull(extract(read_file(markerB), "BOOT=")));
     std::printf("[worker B] boot=%llu\n", bBootId.value());
 
-    wait_marker(markerA, "DONE=true");
-    wait_marker(markerB, "DONE=true");
+    wait_marker(hA, markerA, "DONE=true");
+    wait_marker(hB, markerB, "DONE=true");
     if (aBootId == bBootId) { std::printf("FAIL: distinct boots not issued\n"); return 1; }
     std::printf("[assert] both workers registered with distinct boots and did real work\n");
 
@@ -176,10 +197,10 @@ int main(int argc, char** argv) {
     const std::string markerA2 = "proof_a2.marker";
     { std::ofstream(markerA2, std::ios::trunc).close(); }
     HANDLE hA2 = spawn_process(worker_cmd(10, port, markerA2));
-    wait_marker(markerA2, "BOOT=");
+    wait_marker(hA2, markerA2, "BOOT=");
     const auto a2BootId = WorkerBootId::from(std::stoull(extract(read_file(markerA2), "BOOT=")));
     if (a2BootId == aBootId) { std::printf("FAIL: restarted A got the same boot id\n"); return 1; }
-    wait_marker(markerA2, "DONE=true");
+    wait_marker(hA2, markerA2, "DONE=true");
     std::printf("[assert] restarted worker A carries a FRESH boot id (%llu) and did fresh work\n", a2BootId.value());
 
     {
@@ -205,7 +226,11 @@ int main(int argc, char** argv) {
     std::string p2s;
     while (p2s.empty()) {
         const auto txt = read_file(portFile);
-        if (!txt.empty()) { p2s = txt; break; }
+        if (txt.find('\n') != std::string::npos) { p2s = txt; break; }
+        if (!hCoord2 || WaitForSingleObject(hCoord2, 0) == WAIT_OBJECT_0) {
+            std::printf("FAIL: the fresh coordinator process ended\n");
+            return 1;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     const auto recoverPort = static_cast<std::uint16_t>(std::stoul(p2s));
@@ -214,7 +239,11 @@ int main(int argc, char** argv) {
     const std::string markerA3 = "proof_a3.marker";
     { std::ofstream(markerA3, std::ios::trunc).close(); }
     HANDLE hA3 = spawn_process(worker_cmd(10, recoverPort, markerA3));
-    wait_marker(markerA3, "DONE=true");
+    wait_marker(hA3, markerA3, "DONE=true");
+    if (read_file(markerA3).find("REVALIDATED=true") == std::string::npos) {
+        std::printf("FAIL: the recovered coordinator placed without revalidating its evidence\n");
+        return 1;
+    }
     std::printf("[assert] fresh boot revalidated against the recovered coordinator and did fresh work\n");
 
     kill_process(hB);

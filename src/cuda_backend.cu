@@ -76,8 +76,10 @@ ProofResult run_cuda_proof(void* host_data, std::uint64_t bytes, int iterations)
     ProofResult r;
     r.bytes = bytes;
     r.iterations = iterations;
+    // The kernel index is an int, and every byte handed in is covered by the proof.
+    if (host_data == nullptr || iterations <= 0 || bytes == 0 || bytes % sizeof(float) != 0 ||
+        bytes / sizeof(float) > 0x7FFFFF00ull) return r;
     const int n = static_cast<int>(bytes / sizeof(float));
-    if (n <= 0) { r.ok = false; return r; }
 
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) { r.ok = false; return r; }
@@ -93,27 +95,24 @@ ProofResult run_cuda_proof(void* host_data, std::uint64_t bytes, int iterations)
     float* dev = nullptr;
     if (cudaMalloc(&dev, static_cast<std::size_t>(bytes)) != cudaSuccess) { r.ok = false; return r; }
 
-    for (int iter = 0; iter < iterations; ++iter) {
+    bool ok = true;
+    for (int iter = 0; ok && iter < iterations; ++iter) {
         fill_pattern(host, static_cast<std::uint64_t>(n)); // reset input each iteration
         const auto t0 = now_ns();
-        cudaMemcpy(dev, host, static_cast<std::size_t>(bytes), cudaMemcpyHostToDevice);
+        ok = cudaMemcpy(dev, host, static_cast<std::size_t>(bytes), cudaMemcpyHostToDevice) == cudaSuccess;
         const auto t1 = now_ns();
         const int threads = 256;
         const int blocks = (n + threads - 1) / threads;
         saxpy_kernel<<<blocks, threads>>>(dev, n);
-        cudaDeviceSynchronize();
+        ok = cudaGetLastError() == cudaSuccess && ok;
+        ok = cudaDeviceSynchronize() == cudaSuccess && ok;
         const auto t2 = now_ns();
-        cudaMemcpy(host, dev, static_cast<std::size_t>(bytes), cudaMemcpyDeviceToHost);
+        ok = cudaMemcpy(host, dev, static_cast<std::size_t>(bytes), cudaMemcpyDeviceToHost) == cudaSuccess && ok;
         const auto t3 = now_ns();
         r.timings.h2d_ns = t1 - t0;
         r.timings.kernel_ns = t2 - t1;
         r.timings.d2h_ns = t3 - t2;
-    }
-
-    bool ok = true;
-    for (int i = 0; i < n; ++i) {
-        const float expected = 2.0f * static_cast<float>(i % 1000) + 1.0f;
-        if (host[i] != expected) { ok = false; break; }
+        for (int i = 0; ok && i < n; ++i) ok = host[i] == 2.0f * static_cast<float>(i % 1000) + 1.0f;
     }
     r.verified = ok;
     r.ok = ok;
@@ -122,14 +121,14 @@ ProofResult run_cuda_proof(void* host_data, std::uint64_t bytes, int iterations)
     if (cudaMallocHost(&pinned, static_cast<std::size_t>(bytes)) == cudaSuccess) {
         fill_pattern(static_cast<float*>(pinned), static_cast<std::uint64_t>(n));
         const auto p0 = now_ns();
-        cudaMemcpy(dev, pinned, static_cast<std::size_t>(bytes), cudaMemcpyHostToDevice);
-        cudaDeviceSynchronize();
+        const bool copied = cudaMemcpy(dev, pinned, static_cast<std::size_t>(bytes), cudaMemcpyHostToDevice) == cudaSuccess &&
+                            cudaDeviceSynchronize() == cudaSuccess;
         const auto p1 = now_ns();
-        r.timings.pinned_h2d_ns = p1 - p0;
+        if (copied) r.timings.pinned_h2d_ns = p1 - p0; else r.ok = false;
         cudaFreeHost(pinned);
     }
 
-    cudaFree(dev);
+    if (cudaFree(dev) != cudaSuccess) r.ok = false;
     if (cudaGetLastError() != cudaSuccess) r.ok = false;
     return r;
 }

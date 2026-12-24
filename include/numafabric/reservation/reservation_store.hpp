@@ -61,9 +61,11 @@ struct ReserveRequest {
 class ReservationStore {
 public:
     // node_capacity: returns per-node host-memory capacity; used to enforce
-    // oversubscription against physical/declared limits.
-    explicit ReservationStore(std::function<Capacity(NumaNodeId)> node_capacity = nullptr)
-        : node_capacity_(std::move(node_capacity)) {}
+    // oversubscription against physical/declared limits (zero: no limit is known).
+    // node_slots: returns the execution slots of a node (nullopt: no limit is known).
+    explicit ReservationStore(std::function<Capacity(NumaNodeId)> node_capacity = nullptr,
+                              std::function<std::optional<std::uint32_t>(NumaNodeId)> node_slots = nullptr)
+        : node_capacity_(std::move(node_capacity)), node_limit_slots_(std::move(node_slots)) {}
 
     Reservation reserve(const ReserveRequest& req);
     void release(ReservationId id, std::optional<ReservationGeneration> expected = std::nullopt);
@@ -72,6 +74,17 @@ public:
     // (used by recovery). Returns false with no mutation if capacity no longer
     // permits it.
     bool restore(const Reservation& r);
+
+    // Re-admit a complete persisted set, or nothing: throws without any change when one of the
+    // reservations no longer fits. Ids and generations issued later lie above the watermarks.
+    void restore_all(const std::vector<Reservation>& records, std::uint64_t last_id,
+                     ReservationGeneration generation);
+
+    // The active reservations and both watermarks, taken under one lock.
+    std::vector<Reservation> active(std::uint64_t& last_id, ReservationGeneration& generation) const;
+
+    // A consistent copy of one reservation.
+    std::optional<Reservation> snapshot(ReservationId id) const;
 
     const Reservation* get(ReservationId id) const;
     std::vector<Reservation> all() const;
@@ -88,6 +101,11 @@ public:
 
 private:
     std::function<Capacity(NumaNodeId)> node_capacity_;
+    std::function<std::optional<std::uint32_t>(NumaNodeId)> node_limit_slots_;
+
+    // Under mutex_: why the claim does not fit (empty when it does), and the claim itself.
+    std::string refusal(const Reservation& r) const;
+    void claim(const Reservation& r);
     mutable std::mutex mutex_;
     std::map<ReservationId, Reservation> reservations_;
     std::map<NumaNodeId, std::uint64_t> node_mem_;

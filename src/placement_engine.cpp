@@ -72,7 +72,7 @@ bool PlacementEngine::evaluate_eligibility(const topo::NumaNode& node,
         cost.hard_constraint_violations.push_back("required_node");
         return false;
     }
-    if (req.require_accelerator_locality && req.preferred_accelerator.is_valid()) {
+    if (req.require_accelerator_locality) {
         auto it = model.accelerator_locality.find(req.preferred_accelerator);
         if (it == model.accelerator_locality.end() || !it->second.local_node.is_valid()) {
             cost.eligible = false;
@@ -91,11 +91,16 @@ bool PlacementEngine::evaluate_eligibility(const topo::NumaNode& node,
         return false;
     }
     const auto cap_it = model.node_capacity.find(nid);
-    const auto cap = (cap_it != model.node_capacity.end()) ? cap_it->second.value() : 0ULL;
     const auto res_it = model.reserved_capacity.find(nid);
     const auto reserved = (res_it != model.reserved_capacity.end()) ? res_it->second.value() : 0ULL;
-    const std::uint64_t need = req.memory_footprint.value() + reserved;
-    if (cap != 0 && need > cap) {
+    const auto used_it = model.allocated_capacity.find(nid);
+    const auto allocated = (used_it != model.allocated_capacity.end()) ? used_it->second.value() : 0ULL;
+    // An allocation may lie within a reservation, so the two are not added up.
+    const std::uint64_t committed = std::max<std::uint64_t>(reserved, allocated);
+    const std::uint64_t need = req.memory_footprint.value();
+    // A node without an entry has no known capacity; a known capacity of zero is a limit.
+    if (need != 0 && cap_it != model.node_capacity.end() &&
+        (need > cap_it->second.value() || committed > cap_it->second.value() - need)) {
         cost.eligible = false;
         cost.hard_constraint_violations.push_back("capacity");
         return false;
@@ -112,12 +117,17 @@ LocalityClass PlacementEngine::classify_locality(NumaNodeId node,
             const auto& loc = it->second;
             if (loc.locality == LocalityClass::Unknown) return LocalityClass::Unknown;
             if (loc.locality == LocalityClass::Synthetic) return LocalityClass::Synthetic;
-            if (loc.local_node.is_valid() && loc.local_node == node) return LocalityClass::SameNumaNode;
-            return LocalityClass::SameHostRemoteNuma;
+            if (!loc.local_node.is_valid()) return LocalityClass::Unknown;
+            return loc.local_node == node ? LocalityClass::SameNumaNode : LocalityClass::SameHostRemoteNuma;
         }
+        return LocalityClass::Unknown;
     }
-    if (req.memory_owner_node.is_valid() && req.memory_owner_node == node) return LocalityClass::SameNumaNode;
-    return LocalityClass::SameHostRemoteNuma;
+    // Locality is relative to what the request names; without a reference it is unknown.
+    const NumaNodeId reference = req.memory_owner_node.is_valid() ? req.memory_owner_node
+                                 : req.preferred_node.is_valid()  ? req.preferred_node
+                                                                  : req.current_node;
+    if (!reference.is_valid()) return LocalityClass::Unknown;
+    return reference == node ? LocalityClass::SameNumaNode : LocalityClass::SameHostRemoteNuma;
 }
 
 PlacementDecision PlacementEngine::plan(const topo::HostTopology& topo,
@@ -128,6 +138,7 @@ PlacementDecision PlacementEngine::plan(const topo::HostTopology& topo,
 
     if (req.revalidation_pending) {
         d.kind = PlacementDecisionKind::RevalidationRequired;
+        d.binding_constraint = "revalidation";
         d.reason = "topology/locality evidence is stale or not revalidated";
         d.would_change = "revalidate physical topology before placing";
         d.provenance = Provenance::derived("placement engine");
@@ -180,7 +191,8 @@ PlacementDecision PlacementEngine::plan(const topo::HostTopology& topo,
             d.binding_constraint = "required_node";
             d.reason = "required node cannot satisfy the placement constraints";
             d.would_change = "relax the required-node constraint";
-        } else if (!eliminated.empty() && eliminated.front().find("capacity") != std::string::npos) {
+        } else if (std::any_of(eliminated.begin(), eliminated.end(),
+                               [](const std::string& e) { return e.find("capacity") != std::string::npos; })) {
             d.kind = PlacementDecisionKind::Defer;
             d.binding_constraint = "capacity";
             d.reason = "no node has enough free capacity for the memory footprint";
@@ -219,27 +231,20 @@ PlacementDecision PlacementEngine::plan(const topo::HostTopology& topo,
                              ? LocalityCost::from(best.total.value() - ideal_cost.value())
                              : LocalityCost::zero();
 
-    if ((req.has_required_node || req.require_accelerator_locality) && best.node != ideal) {
-        d.kind = PlacementDecisionKind::Reject;
-        d.binding_constraint = "required_node_or_accelerator_locality";
-        d.reason = "hard locality preference not met by the best eligible node";
-        d.would_change = "relax the hard locality requirement";
-        d.provenance = Provenance::derived("placement engine");
-        d.expected_locality_class = classify_locality(best.node, req, model);
-        return d;
-    }
-
+    // Every eligible node meets the hard constraints, so a node they force is taken even when a
+    // mere preference points elsewhere. A worker already on the chosen node does not move.
+    const bool hard_constraint = req.has_required_node || req.require_accelerator_locality;
+    const bool moves = req.worker_already_bound && best.node != req.current_node;
     if (best.node == ideal) {
-        d.kind = (req.worker_already_bound && best.node != req.current_node)
+        d.kind = moves
                      ? (req.memory_footprint.value() > 0 ? PlacementDecisionKind::Migrate
                                                          : PlacementDecisionKind::Rebind)
                      : PlacementDecisionKind::Place;
         d.expected_penalty = LocalityCost::zero();
-    } else if (req.allow_fallback) {
-        d.kind = (req.worker_already_bound && req.memory_footprint.value() > 0)
+    } else if (req.allow_fallback || hard_constraint) {
+        d.kind = (moves && req.memory_footprint.value() > 0)
                      ? PlacementDecisionKind::Migrate
-                     : (req.worker_already_bound ? PlacementDecisionKind::Rebind
-                                                 : PlacementDecisionKind::PlaceWithPenalty);
+                     : (moves ? PlacementDecisionKind::Rebind : PlacementDecisionKind::PlaceWithPenalty);
     } else {
         d.kind = PlacementDecisionKind::Reject;
         d.binding_constraint = "preferred_node";

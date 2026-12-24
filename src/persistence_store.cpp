@@ -5,12 +5,14 @@
 #include "numafabric/persistence/persistence_store.hpp"
 #include "numafabric/protocol/protocol_frame.hpp" // reuse CRC-32
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <set>
 
+#include <io.h>
 #include <windows.h>
 
 namespace numafabric {
@@ -19,6 +21,7 @@ namespace {
 
 constexpr std::size_t kHeaderSize = 12 + 4 + 4 + 4;
 constexpr std::size_t kMaxPayload = 1u << 28; // 256 MiB
+constexpr std::uint32_t kExtensionTag = 0x3258464Eu; // "NFX2"
 
 class Writer {
 public:
@@ -139,6 +142,11 @@ std::vector<std::uint8_t> serialize(const PersistedState& state) {
     if (state.observations.size() > kMaxPersistedRecords) throw PersistenceError("too many observations");
     w.u32(static_cast<std::uint32_t>(state.observations.size()));
     for (const auto& x : state.observations) write_obs(w, x);
+    w.u32(kExtensionTag);
+    for (const auto& x : state.reservations) { w.u64(x.worker.value()); w.u64(x.owner.value()); }
+    w.u64(state.last_reservation_id);
+    w.u64(state.reservation_generation.value());
+    if (w.buf.size() > kMaxPayload) throw PersistenceError("persisted state too large");
     return std::move(w.buf);
 }
 
@@ -170,12 +178,26 @@ PersistedState deserialize(const std::vector<std::uint8_t>& data) {
 
     const auto pc = r.u32();
     if (pc > kMaxPersistedRecords) throw PersistenceError("impossible placement count");
-    for (std::uint32_t i = 0; i < pc; ++i) s.placements.push_back(read_place(r));
+    seen.clear();
+    for (std::uint32_t i = 0; i < pc; ++i) {
+        s.placements.push_back(read_place(r));
+        if (!seen.insert(s.placements.back().id.value()).second) throw PersistenceError("duplicate placement id");
+    }
 
     const auto oc = r.u32();
     if (oc > kMaxPersistedRecords) throw PersistenceError("impossible observation count");
-    for (std::uint32_t i = 0; i < oc; ++i) s.observations.push_back(read_obs(r));
+    seen.clear();
+    for (std::uint32_t i = 0; i < oc; ++i) {
+        s.observations.push_back(read_obs(r));
+        if (!seen.insert(s.observations.back().id.value()).second) throw PersistenceError("duplicate observation id");
+    }
 
+    if (!r.at_end()) { // absent in version 1
+        if (r.u32() != kExtensionTag) throw PersistenceError("trailing garbage after persisted state");
+        for (auto& x : s.reservations) { x.worker = WorkerId::from(r.u64()); x.owner = ProcessId::from(r.u64()); }
+        s.last_reservation_id = r.u64();
+        s.reservation_generation = ReservationGeneration::from(r.u64());
+    }
     if (!r.at_end()) throw PersistenceError("trailing garbage after persisted state");
     return s;
 }
@@ -192,18 +214,27 @@ void save(const PersistedState& state, const std::string& path) {
     for (int i = 0; i < 4; ++i) container.push_back(static_cast<std::uint8_t>((crc >> (8 * i)) & 0xFF));
     container.insert(container.end(), payload.begin(), payload.end());
 
-    const auto tmp = path + ".tmp";
-    {
-        std::ofstream os(tmp, std::ios::binary);
-        if (!os) throw PersistenceError("cannot open temp file for write");
-        os.write(reinterpret_cast<const char*>(container.data()), static_cast<std::streamsize>(container.size()));
-        os.flush();
-        if (!os) throw PersistenceError("write failed while persisting state");
-        os.close();
+    // The temp name is unique, so concurrent saves never write into each other's file.
+    static std::atomic<std::uint64_t> counter{0};
+    const auto tmp = path + "." + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++counter) + ".tmp";
+    std::FILE* f = nullptr;
+    if (fopen_s(&f, tmp.c_str(), "wb") != 0 || !f) throw PersistenceError("cannot open temp file for write");
+    bool written = std::fwrite(container.data(), 1, container.size(), f) == container.size();
+    written = std::fflush(f) == 0 && written;
+    written = _commit(_fileno(f)) == 0 && written; // the data is on the device before the rename
+    written = std::fclose(f) == 0 && written;
+    if (!written) {
+        std::remove(tmp.c_str());
+        throw PersistenceError("write failed while persisting state");
     }
-    // Atomic replace: rename temp over the destination.
-    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        throw PersistenceError("atomic rename failed");
+    // Atomic replace: rename temp over the destination (a reader may hold it open for a moment).
+    for (int attempt = 0; !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); ++attempt) {
+        const DWORD error = GetLastError();
+        if ((error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) || attempt == 200) {
+            std::remove(tmp.c_str());
+            throw PersistenceError("atomic rename failed");
+        }
+        Sleep(10);
     }
 }
 
@@ -215,7 +246,7 @@ PersistedState load(const std::string& path) {
     if (std::memcmp(container.data(), kContainerMagic, 12) != 0) throw PersistenceError("persisted magic mismatch");
     std::uint32_t version = 0;
     for (int i = 0; i < 4; ++i) version |= (static_cast<std::uint32_t>(container[12 + i]) << (8 * i));
-    if (version != kContainerVersion) throw PersistenceError("unsupported persistence version");
+    if (version == 0 || version > kContainerVersion) throw PersistenceError("unsupported persistence version");
     std::uint32_t payload_len = 0;
     for (int i = 0; i < 4; ++i) payload_len |= (static_cast<std::uint32_t>(container[16 + i]) << (8 * i));
     if (payload_len > kMaxPayload) throw PersistenceError("impossible persisted payload length");

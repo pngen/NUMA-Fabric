@@ -23,6 +23,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace numafabric {
@@ -81,6 +82,8 @@ struct AllocationResult {
     AllocationKind kind = AllocationKind::Host;
     bool touched = false;
     PlacementMode requested_mode = PlacementMode::Any;
+    // Bytes per node of an allocation spread over several nodes (empty: all on one node).
+    std::vector<std::pair<NumaNodeId, Bytes>> node_shares;
 
     [[nodiscard]] bool ok() const noexcept {
         if (granted_bytes.value() == 0) return false;
@@ -115,6 +118,11 @@ public:
 
     // Accelerator enumeration.
     virtual std::vector<accel::AcceleratorInfo> enumerate_accelerators() = 0;
+
+    // Relative cost of reaching node b from node a (uniform unless the backend knows better).
+    virtual LocalityCost node_distance(NumaNodeId a, NumaNodeId b) const {
+        return LocalityCost::from(a == b ? 0 : 100);
+    }
 
     // Optional: does this backend provide genuinely measured locality?
     virtual bool provides_measured_locality() const noexcept { return false; }

@@ -24,7 +24,7 @@ LocalityCost SyntheticConfig::distance(NumaNodeId a, NumaNodeId b) const {
     if (!distances.empty()) {
         const auto an = a.value();
         const auto bn = b.value();
-        if (an <= distances.size() && bn <= distances.size()) {
+        if (an >= 1 && bn >= 1 && an <= distances.size() && bn <= distances[an - 1].size()) {
             return distances[an - 1][bn - 1];
         }
     }
@@ -38,7 +38,9 @@ constexpr std::uint64_t kDefaultNodeCapacity = 16ULL * 1024 * 1024 * 1024; // 16
 class SyntheticBackend final : public Backend {
 public:
     explicit SyntheticBackend(SyntheticConfig cfg)
-        : cfg_(std::move(cfg)), next_region_(1) {}
+        : cfg_(std::move(cfg)), next_region_(1) {
+        if (cfg_.node_count == 0) throw BackendError("synthetic model needs at least one node");
+    }
 
     BackendKind kind() const noexcept override { return BackendKind::Synthetic; }
     std::string kind_name() const override { return "synthetic"; }
@@ -142,6 +144,9 @@ public:
         if (spec.mode == PlacementMode::Interleaved) {
             return allocate_interleaved(spec);
         }
+        if (target.is_valid() && !node_exists(target)) {
+            throw BackendError("synthetic model has no node " + target.to_string());
+        }
 
         NumaNodeId chosen = choose_node_for(spec, target, allow_fallback);
         if (!chosen.is_valid()) {
@@ -164,36 +169,33 @@ public:
         r.locality_known = true;      // deterministic within the synthetic model
         r.observed_node = chosen;
         // record usage & node for later free.
-        region_node_[r.region_id] = chosen;
+        region_shares_[r.region_id] = {{chosen, bytes}};
         used_[chosen] += bytes;
         return r;
     }
 
     void free(const AllocationResult& alloc) override {
         if (!alloc.region_id.is_valid()) return;
-        auto it = region_node_.find(alloc.region_id);
-        if (it == region_node_.end()) return;
-        const auto node = it->second;
-        const auto bytes = alloc.granted_bytes.value();
-        auto uit = used_.find(node);
-        if (uit != used_.end()) {
-            if (bytes >= uit->second) { uit->second = 0; } else { uit->second -= bytes; }
-        }
-        region_node_.erase(alloc.region_id);
+        auto it = region_shares_.find(alloc.region_id);
+        if (it == region_shares_.end()) return;
+        for (const auto& [node, bytes] : it->second) used_[node] -= bytes;
+        region_shares_.erase(it);
     }
 
     std::optional<NumaNodeId> probe_allocation_node(const AllocationResult& alloc) override {
-        auto it = region_node_.find(alloc.region_id);
-        if (it != region_node_.end()) return it->second;
-        return alloc.observed_node;
+        auto it = region_shares_.find(alloc.region_id);
+        if (it == region_shares_.end()) return alloc.observed_node;
+        if (it->second.size() != 1) return std::nullopt; // spread over several nodes
+        return it->second.front().first;
     }
 
     affinity::AffinitySet current_thread_affinity() override {
         affinity::AffinitySet s;
         // Synthetic thread belongs to the configured local node's first processor.
-        const auto node = cfg_.local_thread_node;
-        s.add_processor(ProcessorGroupId::from(1), 0);
-        (void)node;
+        const auto global = static_cast<std::uint64_t>(cfg_.local_thread_node) * cfg_.processors_per_node;
+        const auto group_cap = std::max<std::uint32_t>(1, cfg_.group_capacity);
+        s.add_processor(ProcessorGroupId::from(global / group_cap + 1),
+                        static_cast<std::uint32_t>(global % group_cap));
         return s;
     }
 
@@ -201,6 +203,8 @@ public:
         // Synthetic: no OS thread is actually moved.
         return !set.empty();
     }
+
+    LocalityCost node_distance(NumaNodeId a, NumaNodeId b) const override { return cfg_.distance(a, b); }
 
     std::vector<accel::AcceleratorInfo> enumerate_accelerators() override {
         std::vector<accel::AcceleratorInfo> out;
@@ -217,6 +221,7 @@ public:
             info.locality.locality = ap.locality;
             info.locality.accelerator = info.id;
             info.locality.local_node = ap.node;
+            info.locality.provenance = info.provenance;
             if (ap.locality == LocalityClass::SameNumaNode) { info.locality.node_is_certain = true; }
             out.push_back(std::move(info));
         }
@@ -226,9 +231,10 @@ public:
 private:
     SyntheticConfig cfg_;
     std::uint64_t next_region_;
-    std::map<MemoryRegionId, NumaNodeId> region_node_;
+    std::map<MemoryRegionId, std::vector<std::pair<NumaNodeId, std::uint64_t>>> region_shares_;
     std::map<NumaNodeId, std::uint64_t> used_;
 
+    bool node_exists(NumaNodeId n) const { return n.is_valid() && n.value() <= cfg_.node_count; }
     std::uint64_t capacity_for(NumaNodeId n) const {
         if (cfg_.node_capacities.empty()) return kDefaultNodeCapacity;
         const auto idx = n.value() - 1;
@@ -255,22 +261,39 @@ private:
         return NumaNodeId::invalid();
     }
     AllocationResult allocate_interleaved(const AllocationSpec& spec) {
-        // Round-robin across interleave_nodes (or all nodes).
-        std::vector<NumaNodeId> nodes = spec.interleave_nodes;
+        // Round-robin across interleave_nodes (or all nodes), each node once.
+        std::vector<NumaNodeId> nodes;
+        for (const auto n : spec.interleave_nodes) {
+            if (!node_exists(n)) throw BackendError("synthetic model has no node " + n.to_string());
+            if (std::find(nodes.begin(), nodes.end(), n) == nodes.end()) nodes.push_back(n);
+        }
         if (nodes.empty()) {
             for (std::uint32_t i = 0; i < cfg_.node_count; ++i) nodes.push_back(NumaNodeId::from(static_cast<std::uint64_t>(i) + 1));
         }
-        const auto chunk = std::max<std::uint64_t>(1, spec.bytes.value() / static_cast<std::uint64_t>(nodes.size()));
+        const auto each = spec.bytes.value() / nodes.size();
+        const auto rest = spec.bytes.value() % nodes.size();
+        std::vector<std::pair<NumaNodeId, std::uint64_t>> shares;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            const auto bytes = each + (i < rest ? 1 : 0);
+            if (bytes == 0) continue;
+            if (bytes > capacity_for(nodes[i]) - used_for(nodes[i]))
+                throw BackendError("interleaved allocation exceeds the capacity of node " + nodes[i].to_string());
+            shares.emplace_back(nodes[i], bytes);
+        }
         AllocationResult r;
         r.region_id = MemoryRegionId::from(next_region_++);
         r.kind = AllocationKind::Synthetic;
         r.requested_mode = spec.mode;
         r.granted_bytes = spec.bytes;
         r.ptr = nullptr; r.ptr_valid = false;
-        r.locality_known = true;
-        r.observed_node = nodes.empty() ? NumaNodeId::invalid() : nodes.front();
-        for (auto& n : nodes) { used_[n] += chunk; }
-        region_node_[r.region_id] = r.observed_node;
+        // Pages spread over several nodes have no single node.
+        r.locality_known = shares.size() == 1;
+        r.observed_node = shares.size() == 1 ? shares.front().first : NumaNodeId::invalid();
+        for (const auto& [n, bytes] : shares) {
+            used_[n] += bytes;
+            if (shares.size() > 1) r.node_shares.emplace_back(n, Bytes::from(bytes));
+        }
+        region_shares_[r.region_id] = std::move(shares);
         return r;
     }
 };

@@ -14,6 +14,7 @@
 #include "numafabric/memory/memory_region.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -74,7 +75,14 @@ public:
         NumaNodeId new_node = NumaNodeId::invalid();
         MemoryGeneration generation = MemoryGeneration::invalid();
     };
-    MigrationView governed_reallocate(MemoryRegionId id, NumaNodeId target, bool copy_data);
+    // `authorized` (optional) is asked again at the commit: a migration whose authority ended
+    // while it ran leaves the original allocation in place. It must not call this manager.
+    MigrationView governed_reallocate(MemoryRegionId id, NumaNodeId target, bool copy_data,
+                                      const std::function<bool()>& authorized = {});
+
+    // Enter MIGRATION_PENDING for `worker`. A region rebound by an earlier migration is settled
+    // first; a region associated with another worker is refused.
+    void request_migration(MemoryRegionId id, WorkerId worker);
 
     // Per-node accounting.
     std::uint64_t per_node_allocated(NumaNodeId id) const;
@@ -97,6 +105,9 @@ private:
     void add_node_usage(NumaNodeId node, std::uint64_t bytes);
     void sub_node_usage(NumaNodeId node, std::uint64_t bytes, bool allow_underflow_error);
     NumaNodeId choose_observed_node(const MemoryRegion& r) const;
+    // Bytes whose node is unknown are accounted under the invalid node id.
+    void add_region_usage(const MemoryRegion& r);
+    void sub_region_usage(const MemoryRegion& r);
 };
 
 } // namespace memory

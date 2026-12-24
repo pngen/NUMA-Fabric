@@ -28,6 +28,7 @@ bool send_all(SOCKET s, const std::vector<std::uint8_t>& data) {
 WorkerSession::~WorkerSession() { close(); }
 
 bool WorkerSession::connect(const std::string& host, std::uint16_t port) {
+    close();
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -36,7 +37,7 @@ bool WorkerSession::connect(const std::string& host, std::uint16_t port) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     if (host == "127.0.0.1") addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    else { inet_pton(AF_INET, host.c_str(), &addr.sin_addr); }
+    else if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { closesocket(s); WSACleanup(); return false; }
     if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
         closesocket(s); WSACleanup(); return false;
     }
@@ -49,8 +50,19 @@ void WorkerSession::close() {
     if (sock_) { closesocket(static_cast<SOCKET>(sock_)); sock_ = 0; WSACleanup(); }
 }
 
+std::optional<protocol::Frame> WorkerSession::request(protocol::MsgType type, const protocol::WireWriter& payload,
+                                                      protocol::MsgType expected) {
+    last_error_ = false;
+    last_error_code_ = 0;
+    last_error_message_.clear();
+    if (!send_frame(protocol::encode_frame(static_cast<std::uint16_t>(type), payload.data()))) return std::nullopt;
+    auto reply = recv_frame();
+    if (!reply || reply->type != static_cast<std::uint16_t>(expected)) return std::nullopt;
+    return reply;
+}
+
 bool WorkerSession::send_frame(const std::vector<std::uint8_t>& frame) {
-    return send_all(static_cast<SOCKET>(sock_), frame);
+    return sock_ != 0 && send_all(static_cast<SOCKET>(sock_), frame);
 }
 
 std::optional<protocol::Frame> WorkerSession::recv_frame() {
@@ -91,10 +103,8 @@ WorkerSession::RegisterInfo WorkerSession::send_register(WorkerId id, ProcessId 
     protocol::WireWriter w;
     w.u64(id.value());
     w.u64(pid.value());
-    auto frame = protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::Register), w.data());
-    send_frame(frame);
     RegisterInfo info;
-    auto reply = recv_frame();
+    const auto reply = request(protocol::MsgType::Register, w, protocol::MsgType::RegisterAck);
     if (!reply) return info;
     protocol::WireReader r(reply->payload);
     info.boot = WorkerBootId::from(r.u64());
@@ -108,10 +118,8 @@ WorkerSession::RegisterInfo WorkerSession::send_register(WorkerId id, ProcessId 
 
 WorkerSession::DiscoverInfo WorkerSession::send_discover() {
     protocol::WireWriter w;
-    auto frame = protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::DiscoverRequest), w.data());
-    send_frame(frame);
     DiscoverInfo info;
-    auto reply = recv_frame();
+    const auto reply = request(protocol::MsgType::DiscoverRequest, w, protocol::MsgType::DiscoverReply);
     if (!reply) return info;
     protocol::WireReader r(reply->payload);
     info.node_count = r.u32();
@@ -132,10 +140,9 @@ WorkerSession::PlacementOut WorkerSession::send_placement(WorkerId id, WorkerBoo
     w.u64(id.value()); w.u64(boot.value()); w.u64(epoch); w.u64(footprint); w.u64(pref); w.u64(required);
     w.u8(has_required ? 1 : 0); w.u8(require_accel ? 1 : 0); w.u64(accel); w.u32(cpu);
     w.u8(allow_fallback ? 1 : 0); w.u8(revalidation ? 1 : 0);
-    send_frame(protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::PlacementRequest), w.data()));
     PlacementOut out;
-    auto reply = recv_frame();
-    if (!reply || reply->type == static_cast<std::uint16_t>(protocol::MsgType::Error)) return out;
+    const auto reply = request(protocol::MsgType::PlacementRequest, w, protocol::MsgType::PlacementReply);
+    if (!reply) return out;
     protocol::WireReader r(reply->payload);
     out.ok = true;
     out.decision = r.u8();
@@ -161,10 +168,9 @@ std::pair<std::uint64_t, std::uint64_t> WorkerSession::send_reserve(WorkerId id,
     protocol::WireWriter w;
     w.u64(id.value()); w.u64(boot.value()); w.u64(node); w.u64(bytes); w.u32(cpu); w.u64(accel);
     w.u8(accel_cap ? 1 : 0);
-    send_frame(protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::ReserveRequest), w.data()));
-    auto reply = recv_frame();
+    const auto reply = request(protocol::MsgType::ReserveRequest, w, protocol::MsgType::ReserveReply);
     std::pair<std::uint64_t, std::uint64_t> out{0, 0};
-    if (!reply || reply->type == static_cast<std::uint16_t>(protocol::MsgType::Error)) return out;
+    if (!reply) return out;
     protocol::WireReader r(reply->payload);
     out.first = r.u64();
     out.second = r.u64();
@@ -174,19 +180,16 @@ std::pair<std::uint64_t, std::uint64_t> WorkerSession::send_reserve(WorkerId id,
 bool WorkerSession::send_release(WorkerId id, WorkerBootId boot, std::uint64_t reservation_id) {
     protocol::WireWriter w;
     w.u64(id.value()); w.u64(boot.value()); w.u64(reservation_id);
-    send_frame(protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::ReleaseRequest), w.data()));
-    auto reply = recv_frame();
-    return reply && reply->type != static_cast<std::uint16_t>(protocol::MsgType::Error);
+    return request(protocol::MsgType::ReleaseRequest, w, protocol::MsgType::ReleaseReply).has_value();
 }
 
 std::pair<std::uint64_t, std::uint64_t> WorkerSession::send_bind(WorkerId id, WorkerBootId boot,
                                                                  std::uint64_t node, bool apply) {
     protocol::WireWriter w;
     w.u64(id.value()); w.u64(boot.value()); w.u64(node); w.u8(apply ? 1 : 0);
-    send_frame(protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::BindRequest), w.data()));
-    auto reply = recv_frame();
+    const auto reply = request(protocol::MsgType::BindRequest, w, protocol::MsgType::BindReply);
     std::pair<std::uint64_t, std::uint64_t> out{0, 0};
-    if (!reply || reply->type == static_cast<std::uint16_t>(protocol::MsgType::Error)) return out;
+    if (!reply) return out;
     protocol::WireReader r(reply->payload);
     out.first = r.u64(); out.second = r.u64();
     return out;
@@ -196,9 +199,8 @@ bool WorkerSession::send_migrate(WorkerId id, WorkerBootId boot, std::uint64_t r
                                  std::uint64_t target, std::string reason) {
     protocol::WireWriter w;
     w.u64(id.value()); w.u64(boot.value()); w.u64(region); w.u64(target); w.str(reason);
-    send_frame(protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::MigrateRequest), w.data()));
-    auto reply = recv_frame();
-    if (!reply || reply->type == static_cast<std::uint16_t>(protocol::MsgType::Error)) return false;
+    const auto reply = request(protocol::MsgType::MigrateRequest, w, protocol::MsgType::MigrateReply);
+    if (!reply) return false;
     protocol::WireReader r(reply->payload);
     return r.u8() != 0;
 }
@@ -207,15 +209,18 @@ bool WorkerSession::send_observe(WorkerId id, WorkerBootId boot, std::uint64_t n
                                  std::uint8_t source, bool stale) {
     protocol::WireWriter w;
     w.u64(id.value()); w.u64(boot.value()); w.u64(node); w.u8(source); w.u8(stale ? 1 : 0);
-    send_frame(protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::ObserveReport), w.data()));
-    auto reply = recv_frame();
-    return reply && reply->type != static_cast<std::uint16_t>(protocol::MsgType::Error);
+    return request(protocol::MsgType::ObserveReport, w, protocol::MsgType::ObserveAck).has_value();
 }
 
 bool WorkerSession::send_ping() {
     protocol::WireWriter w;
-    send_frame(protocol::encode_frame(static_cast<std::uint16_t>(protocol::MsgType::Ping), w.data()));
-    return recv_frame().has_value();
+    return request(protocol::MsgType::Ping, w, protocol::MsgType::Pong).has_value();
+}
+
+bool WorkerSession::send_revalidate(WorkerId id, WorkerBootId boot) {
+    protocol::WireWriter w;
+    w.u64(id.value()); w.u64(boot.value());
+    return request(protocol::MsgType::RevalidateRequest, w, protocol::MsgType::RevalidateReply).has_value();
 }
 
 } // namespace worker

@@ -1,5 +1,11 @@
 @PACKAGE_INIT@
 
+# The exported CUDA library links the toolkit's targets.
+if(@NUMAFABRIC_ENABLE_CUDA@)
+    include(CMakeFindDependencyMacro)
+    find_dependency(CUDAToolkit)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/NUMAFabricTargets.cmake")
 
 check_required_components(NUMAFabric)
